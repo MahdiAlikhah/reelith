@@ -1,0 +1,84 @@
+name: Release
+
+# Publishes to PyPI when a version tag is pushed (e.g. `git tag v0.1.0`).
+# Uses PyPI Trusted Publishing: no API token, no secrets. Configure the
+# publisher once at https://pypi.org/manage/account/publishing/ with
+#   owner/repo = MahdiAlikhah/reelith, workflow = release.yml, environment = pypi
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    name: wheel ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, platform: linux-x86_64 }
+          - { runner: windows-latest, platform: windows-x86_64 }
+          # macOS: `macos-latest` is arm64; Intel needs an explicit -intel label.
+          # `macos-13` is retired, so it must not be used here.
+          - { runner: macos-15-intel, platform: macos-x86_64 }
+          - { runner: macos-latest, platform: macos-aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # abi3-py311: one wheel per platform covers every Python >= 3.11, so the
+      # interpreter here only needs to be new enough for maturin to inspect.
+      # --compatibility pypi runs PyPI's platform-tag check before upload.
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist --compatibility pypi
+          manylinux: auto
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.platform }}
+          path: dist/*.whl
+
+  sdist:
+    name: sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  publish:
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write # Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Check the tag matches the version
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME#v}"
+          built=$(ls dist/*.tar.gz | head -1 | sed -E 's/.*reelith-(.*)\.tar\.gz/\1/')
+          echo "tag=$tag built=$built"
+          [ "$tag" = "$built" ] || { echo "::error::tag $tag != version $built"; exit 1; }
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

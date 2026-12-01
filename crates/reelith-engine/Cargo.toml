@@ -1,0 +1,18 @@
+[package]
+name = "reelith-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "reelith_engine"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Off by default so `cargo test` links libpython; maturin enables it for the wheel.
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { workspace = true }
+memmap2 = "0.9"

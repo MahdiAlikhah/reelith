@@ -1,0 +1,504 @@
+"""The only LLM-facing surface: three MCP tools over stdio.
+
+The server never calls an LLM. The client (Claude Desktop et al.) routes language
+to these tools and renders what comes back.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import sys
+from pathlib import Path
+from typing import TypedDict
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ResourceError, ToolError
+
+from reelith.context import Context, StartupError, build_context
+from reelith.ingest import archive as archive_mod
+from reelith.ingest import rss as rss_mod
+from reelith.ingest import scraper as scraper_mod
+from reelith.oov import MissingAnchorError
+from reelith.prompts import SYSTEM_PROMPT
+from reelith.rl import FeedbackType, history_weights
+from reelith.state import FeedbackEvent
+
+DEFAULT_K = 10
+MAX_MISSING_REPORTED = 10
+HEART = "\u2665"
+
+
+# -- result schemas (LLM-facing contract; changes are ask-first) -----------
+class UnresolvedFilm(TypedDict):
+    slug: str
+    title: str
+    year: int | None
+
+
+class IngestResult(TypedDict):
+    source: str
+    total_events: int
+    new_events: int
+    unresolved: list[UnresolvedFilm]
+    policy_initialized: bool
+
+
+class MissingAnchor(TypedDict):
+    title: str
+    reason: str
+
+
+class Recommendation(TypedDict):
+    film_id: int
+    slug: str
+    title: str
+    year: int | None
+    score: float
+
+
+class QueryResult(TypedDict):
+    results: list[Recommendation]
+    missing_anchors: list[MissingAnchor]
+    region_size: int
+    mode: str
+
+
+class FeedbackResult(TypedDict):
+    policy_updated: bool
+    exploration_temperature: float
+    update_count: int
+
+
+_context: Context | None = None
+
+
+def _ctx() -> Context:
+    global _context
+    if _context is None:
+        _context = build_context()
+    return _context
+
+
+def set_context(ctx: Context | None) -> None:
+    """Inject a prepared context (tests, or a caller that built one already)."""
+    global _context
+    _context = ctx
+
+
+def create_server() -> MCPServer:
+    server = MCPServer(
+        name="reelith",
+        version="0.0.1",
+        instructions=SYSTEM_PROMPT,
+        # The tool set is fixed for the process lifetime, so we never emit
+        # list-changed notifications. Without this the server advertises
+        # listChanged/subscribe=true, which is a capability it cannot honour.
+        subscriptions=False,
+    )
+    _register(server)
+    _register_resources(server)
+    _register_prompts(server)
+    return server
+
+
+def _register_resources(server: MCPServer) -> None:
+    """Read-only views of what the engine already holds.
+
+    Resources let a human attach engine state to a conversation, which no tool
+    can do: tool results are transient, resources are visible in the client's
+    attachment picker and re-readable by the model.
+    """
+
+    @server.resource(
+        "reelith://index",
+        name="index",
+        title="Index summary",
+        description="Size, dimensions and provenance of the loaded vector index.",
+        mime_type="application/json",
+    )
+    def index_summary() -> str:
+        ctx = _ctx()
+        meta = ctx.artifact.meta()
+        return json.dumps(
+            {
+                "films": meta.get("films"),
+                "dim": meta.get("dim"),
+                "ratings": meta.get("ratings"),
+                "users": meta.get("users"),
+                "reduction": meta.get("reduction"),
+                "source": meta.get("source"),
+                "watched_in_history": len(ctx.state.watched_film_ids()),
+            },
+            indent=2,
+        )
+
+    @server.resource(
+        "reelith://history",
+        name="history",
+        title="Watch history",
+        description="Films are in your history with the rating that counts. Newest first.",
+        mime_type="application/json",
+    )
+    def history() -> str:
+        ctx = _ctx()
+        by_id = {f.film_id: f for f in ctx.artifact.films}
+        rows = []
+        for event in ctx.state.rated_history():
+            film = by_id.get(event["film_id"])
+            rows.append(
+                {
+                    "film_id": event["film_id"],
+                    "slug": film.slug if film else None,
+                    "title": film.title if film else None,
+                    "year": film.year if film else None,
+                    "rating": event["rating"],
+                    "liked": event["liked"],
+                    "watched_date": event["watched_date"],
+                }
+            )
+        return json.dumps(rows, indent=2)
+
+    @server.resource(
+        "reelith://films/{slug}",
+        name="film",
+        title="Film record",
+        description=(
+            "One film as the index sees it. Only `year` is populated for some "
+            "films; the artifact has no genres, director or runtime."
+        ),
+        mime_type="application/json",
+    )
+    def film(slug: str) -> str:
+        ctx = _ctx()
+        found = ctx.artifact.by_slug(slug)
+        if found is None:
+            # ResourceError, not ValueError: the SDK reports a bare ValueError as
+            # an internal error instead of a 404-style lookup failure.
+            raise ResourceError(f"no film with slug {slug!r}")
+        return json.dumps(
+            {
+                "film_id": found.film_id,
+                "slug": found.slug,
+                "title": found.title,
+                "year": found.year,
+                "runtime_minutes": found.runtime_minutes,
+                "director": found.director,
+                "genres": list(found.genres),
+            },
+            indent=2,
+        )
+
+
+def _register_prompts(server: MCPServer) -> None:
+    """The two jobs a user starts rather than the model.
+    """
+
+    @server.prompt(
+        name="recommend",
+        title="Recommend films",
+        description="Start from a mood or a comparison; the assistant finds anchors.",
+    )
+    def recommend(mood: str) -> str:
+        return (
+            f"I want {mood}.\n\n"
+            "Turn that into 1-3 anchor films, then call query_embedding_space and "
+            "show me only what it returns."
+        )
+
+    @server.prompt(
+        name="onboard",
+        title="Load my Letterboxd history",
+        description="Set up the personal side: a username or an export zip.",
+    )
+    def onboard() -> str:
+        return (
+            "Set up reelith for my Letterboxd account. Ask me for my username or "
+            "the path to my export zip, then call ingest_letterboxd_data with "
+            "exactly one of them."
+        )
+
+
+def _register(server: MCPServer) -> None:
+    @server.tool(structured_output=True)
+    async def ingest_letterboxd_data(
+        username: str | None = None,
+        local_zip_path: str | None = None,
+        max_pages: int = 100,
+    ) -> IngestResult:
+        """Load the user's film history from a public Letterboxd profile or export zip.
+
+        Pass exactly one of `username` (public profile) or `local_zip_path`
+        (a `.zip` export). The zip is the fallback for private profiles.
+        """
+        if bool(username) == bool(local_zip_path):
+            raise ToolError(
+                "pass exactly one of username or local_zip_path "
+                f"(got username={username!r}, local_zip_path={local_zip_path!r})"
+            )
+        ctx = _ctx()
+
+        if local_zip_path:
+            result = await asyncio.to_thread(
+                archive_mod.ingest_from_zip,
+                Path(local_zip_path),
+                state=ctx.state,
+                artifact=ctx.artifact,
+            )
+        else:
+            # Diary/ratings pages answer 403 to non-browser clients; RSS still
+            # serves recent watches, so fall back to it instead of failing.
+            try:
+                result = await scraper_mod.ingest_from_username(
+                    username,
+                    state=ctx.state,
+                    artifact=ctx.artifact,
+                    max_pages=max_pages,
+                )
+            except Exception:
+                result = await rss_mod.ingest_from_rss(
+                    username, state=ctx.state, artifact=ctx.artifact
+                )
+
+        initialized = _initialize_policy(ctx, result)
+        return {
+            "source": result.source,
+            "total_events": result.counts.total,
+            "new_events": result.counts.new,
+            "unresolved": _unresolved_payload(ctx, result.unresolved),
+            "policy_initialized": initialized,
+        }
+
+    @server.tool(structured_output=True)
+    async def query_embedding_space(
+        positive_anchor_movies: list[str],
+        negative_anchor_movies: list[str] | None = None,
+        k: int = DEFAULT_K,
+        director: str | None = None,
+        year_min: int | None = None,
+        year_max: int | None = None,
+        runtime_max_minutes: int | None = None,
+        include_watched: bool = False,
+        seed: int | None = None,
+    ) -> QueryResult:
+        """Recommend films near the given anchors.
+
+        Anchors are film titles you name yourself from the user's mood — never
+        mood words. `missing_anchors` lists titles outside the local index.
+        """
+        ctx = _ctx()
+        if not positive_anchor_movies:
+            raise ToolError("positive_anchor_movies must contain at least one title")
+        if k <= 0:
+            raise ToolError(f"k must be positive, got {k}")
+        if year_min is not None and year_max is not None and year_min > year_max:
+            raise ToolError(f"year_min {year_min} is after year_max {year_max}")
+
+        pos_rows, pos_vecs, missing = _resolve_titles(ctx, positive_anchor_movies)
+        neg_rows, neg_vecs, missing_neg = _resolve_titles(ctx, negative_anchor_movies or [])
+        missing.extend(missing_neg)
+
+        if not pos_rows and not neg_rows and not pos_vecs and not neg_vecs:
+            return {
+                "results": [],
+                "missing_anchors": missing[:MAX_MISSING_REPORTED],
+                "region_size": 0,
+                "mode": "none",
+            }
+
+        query = ctx.policy.build_query(
+            pos_rows, neg_rows, ctx.engine, pos_vecs=pos_vecs, neg_vecs=neg_vecs
+        )
+
+        restrict = None
+        if any(v is not None for v in (director, year_min, year_max, runtime_max_minutes)):
+            restrict = ctx.artifact.rows_matching(
+                director=director,
+                year_min=year_min,
+                year_max=year_max,
+                runtime_max=runtime_max_minutes,
+            ).tolist()
+            if not restrict:
+                return {
+                    "results": [],
+                    "missing_anchors": missing[:MAX_MISSING_REPORTED],
+                    "region_size": 0,
+                    "mode": "filtered",
+                }
+
+        exclude = []
+        if not include_watched:
+            # State stores film ids; the engine works in row indices.
+            watched = ctx.state.watched_film_ids()
+            exclude = [f.row for f in ctx.artifact.films if f.film_id in watched]
+
+        result = await asyncio.to_thread(
+            ctx.engine.query,
+            list(query),
+            k,
+            exclude,
+            restrict,
+            50,
+            ctx.policy.temperature(),
+            "score",
+            "sample",
+            seed if seed is not None else 0,
+        )
+
+        return {
+            # The engine returns draw order (Hilbert sequence), which is what the
+            # sampler means; a reader expects best-first, so sort for presentation.
+            "results": [
+                {
+                    "film_id": ctx.artifact.films[row].film_id,
+                    "slug": ctx.artifact.films[row].slug,
+                    "title": ctx.artifact.films[row].title,
+                    "year": ctx.artifact.films[row].year,
+                    "score": round(float(score), 4),
+                }
+                for row, score in sorted(
+                    zip(result.rows, result.scores, strict=True),
+                    key=lambda pair: -pair[1],
+                )
+            ],
+            "missing_anchors": missing[:MAX_MISSING_REPORTED],
+            "region_size": min(k, len(pos_rows) + len(neg_rows)) or 0,
+            "mode": "sample",
+        }
+
+    @server.tool(structured_output=True)
+    async def record_rl_feedback(
+        movie_id: int,
+        feedback_type: str,
+        note: str | None = None,
+    ) -> FeedbackResult:
+        """Record what the user thought of a recommendation.
+
+        feedback_type: "accept" (more like this), "reject_dislike" (not for me),
+        or "reject_seen_it" (already seen — stops it being recommended again).
+        """
+        ctx = _ctx()
+        try:
+            fb = FeedbackType(feedback_type)
+        except ValueError:
+            valid = ", ".join(f.value for f in FeedbackType)
+            raise ToolError(
+                f"unknown feedback_type {feedback_type!r}; expected one of {valid}"
+            ) from None
+
+        film = next((f for f in ctx.artifact.films if f.film_id == movie_id), None)
+        if film is None:
+            raise ToolError(
+                f"movie_id {movie_id} is not in the local index; "
+                "use the film_id from query_embedding_space results"
+            )
+
+        ctx.state.append_feedback(
+            FeedbackEvent(film_id=movie_id, feedback_type=fb.value, note=note)
+        )
+
+        if fb is FeedbackType.REJECT_SEEN_IT:
+            ctx.state.add_to_history(movie_id, film.slug, film.title)
+            info = ctx.policy.update(film.row, ctx.artifact.matrix[film.row], fb)
+            policy_updated = False  # mask changed, vector deliberately unchanged
+        else:
+            info = ctx.policy.update(film.row, ctx.artifact.matrix[film.row], fb)
+            policy_updated = True
+
+        return {
+            "policy_updated": policy_updated,
+            "exploration_temperature": round(info.temperature, 4),
+            "update_count": info.update_count,
+        }
+
+
+def _resolve_titles(ctx: Context, titles: list[str]):
+    """Titles -> (rows, synthetic vectors, structured misses).
+
+    Imputed anchors have no row in the mmap, so they travel as vectors and are
+    folded into the query by `Policy.build_query`.
+
+    A trailing year in the title ("Union County (2026)") is honoured: Letterboxd
+    uses the same bare slug for several films, so dropping it silently anchors
+    on a different year's film.
+    """
+    rows: list[int] = []
+    vecs: list[list[float]] = []
+    missing: list[dict] = []
+    for title in titles:
+        name, year = split_title_year(title)
+        try:
+            anchor = ctx.resolver.resolve(name, year)
+        except MissingAnchorError as e:
+            missing.append({"title": title, "reason": e.reason})
+            continue
+        if anchor.row is not None:
+            rows.append(anchor.row)
+        elif anchor.synthetic is not None:
+            vecs.append(list(anchor.synthetic))
+    return rows, vecs, missing
+
+
+TITLE_YEAR_RE = re.compile(r"^(?P<title>.+?)\s*\((?P<year>(?:18|19|20)\d{2})\)\s*$")
+
+
+def split_title_year(text: str) -> tuple[str, int | None]:
+    """`"Union County (2026)"` -> `("Union County", 2026)`; otherwise year None."""
+    m = TITLE_YEAR_RE.match(text or "")
+    if m:
+        return m.group("title"), int(m.group("year"))
+    return (text or "").strip(), None
+
+
+
+def _unresolved_payload(ctx: Context, slugs: list[str]) -> list[dict]:
+    """Report unresolved slugs with whatever metadata the ingest captured."""
+    out = []
+    for slug in slugs[:MAX_MISSING_REPORTED]:
+        film = ctx.artifact.by_slug(slug)
+        out.append(
+            {
+                "slug": slug,
+                "title": film.title if film else slug.replace("-", " ").title(),
+                "year": film.year if film else None,
+            }
+        )
+    return out
+
+
+def _initialize_policy(ctx: Context, result) -> bool:
+    """Initialize S0 from the freshly loaded history, if there is one."""
+    rows = []
+    ratings = []
+    liked = []
+    by_id = {f.film_id: f for f in ctx.artifact.films}
+    for event in ctx.state.rated_history():
+        film = by_id.get(event["film_id"])
+        if film is None:
+            continue
+        rows.append(film.row)
+        ratings.append(event["rating"])
+        liked.append(event["liked"])
+    if not rows:
+        return False
+    ctx.policy.initialize_from_history(rows, ctx.engine, history_weights(ratings, liked))
+    return True
+
+
+def main() -> None:
+    # `reelith doctor` diagnoses the install; everything else is an MCP server.
+    if len(sys.argv) > 1 and sys.argv[1] == "doctor":
+        from reelith.doctor import main as doctor_main
+
+        doctor_main()
+        return
+    try:
+        ctx = build_context()
+    except StartupError as e:
+        raise SystemExit(f"reelith: {e}") from e
+    set_context(ctx)
+    try:
+        create_server().run("stdio")
+    finally:
+        ctx.close()

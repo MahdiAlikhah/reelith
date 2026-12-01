@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/reelith-engine"]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Pinned to the locally cached 0.22 line: this machine's cargo cannot reach
+# crates.io (schannel TLS failure), so offline builds are the only option.
+pyo3 = { version = "0.22", features = ["abi3-py311"] }

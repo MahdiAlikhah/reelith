@@ -1,0 +1,343 @@
+"""SQLite-backed local state: watch history, feedback trajectory, policy vector."""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS watch_event(
+  id INTEGER PRIMARY KEY,
+  film_id INTEGER,
+  slug TEXT NOT NULL,
+  title TEXT NOT NULL,
+  year INTEGER,
+  watched_date TEXT,
+  rating REAL,
+  liked INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL,
+  ingested_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_watch_event
+  ON watch_event(slug, ifnull(watched_date,''), ifnull(rating,-1));
+CREATE INDEX IF NOT EXISTS ix_watch_film ON watch_event(film_id);
+CREATE TABLE IF NOT EXISTS rl_trajectory(
+  id INTEGER PRIMARY KEY,
+  ts TEXT NOT NULL DEFAULT (datetime('now')),
+  film_id INTEGER NOT NULL,
+  feedback_type TEXT NOT NULL,
+  query_id TEXT,
+  reward REAL,
+  note TEXT
+);
+CREATE TABLE IF NOT EXISTS policy_state(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  vector BLOB NOT NULL,
+  exploration_temp REAL NOT NULL,
+  update_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS unresolved_film(
+  slug TEXT PRIMARY KEY,
+  title TEXT,
+  year INTEGER,
+  seen_count INTEGER NOT NULL DEFAULT 1,
+  last_seen TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tmdb_cache(
+  key TEXT PRIMARY KEY,
+  payload TEXT NOT NULL,
+  cached_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ingest_run(
+  id INTEGER PRIMARY KEY,
+  source TEXT NOT NULL,
+  params TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  counts TEXT
+);
+"""
+
+
+@dataclass(frozen=True)
+class WatchEvent:
+    """One film the user has watched. `film_id` is None until resolved."""
+
+    film_id: int | None
+    slug: str
+    title: str
+    year: int | None = None
+    watched_date: str | None = None
+    rating: float | None = None
+    liked: bool = False
+    source: str = "zip"
+
+
+@dataclass(frozen=True)
+class FeedbackEvent:
+    film_id: int
+    feedback_type: str
+    query_id: str | None = None
+    reward: float | None = None
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class IngestCounts:
+    total: int
+    new: int
+    updated: int
+
+
+class StateStore:
+    """Single-user local state. One connection, serialized by a lock."""
+
+    def __init__(self, db_path: str | Path = ":memory:") -> None:
+        self._path = str(db_path)
+        if self._path != ":memory:":
+            Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self._path, check_same_thread=False)
+        try:
+            self._conn.row_factory = sqlite3.Row
+            if self._path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.executescript(SCHEMA)
+            self._ensure_version()
+            self._conn.commit()
+        except BaseException:
+            # A failed open must not leak the handle, or a retry cannot reopen it.
+            self._conn.close()
+            raise
+
+    def _ensure_version(self) -> None:
+        row = self._conn.execute("SELECT version FROM schema_version").fetchone()
+        if row is None:
+            self._conn.execute("INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,))
+        elif row["version"] != SCHEMA_VERSION:
+            raise RuntimeError(
+                f"user_state.db schema v{row['version']} != expected v{SCHEMA_VERSION}; "
+                "migrate or delete the database to rebuild."
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> StateStore:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def upsert_watch_events(self, events: Iterable[WatchEvent]) -> IngestCounts:
+        """Insert watch events; duplicates (same slug/date/rating) are no-ops.
+
+        Idempotent by design: re-ingesting the same archive must never rewrite
+        or rebuild the database (the legacy prototype wiped RL state here).
+        """
+        total = new = 0
+        with self._lock:
+            cur = self._conn.cursor()
+            for ev in events:
+                total += 1
+                cur.execute(
+                    """
+                    INSERT INTO watch_event
+                      (film_id, slug, title, year, watched_date, rating, liked, source)
+                    VALUES (?,?,?,?,?,?,?,?)
+                    ON CONFLICT(slug, ifnull(watched_date,''), ifnull(rating,-1)) DO NOTHING
+                    """,
+                    (
+                        ev.film_id,
+                        ev.slug,
+                        ev.title,
+                        ev.year,
+                        ev.watched_date,
+                        ev.rating,
+                        int(ev.liked),
+                        ev.source,
+                    ),
+                )
+                new += cur.rowcount
+            self._conn.commit()
+        return IngestCounts(total=total, new=new, updated=total - new)
+
+    def watched_film_ids(self) -> set[int]:
+        """Resolved film ids the user has seen — the hard-negative mask."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT film_id FROM watch_event WHERE film_id IS NOT NULL"
+            ).fetchall()
+        return {int(r["film_id"]) for r in rows}
+
+    def rated_history(self) -> list[dict]:
+        """Every resolved watch with its rating and like flag, newest first.
+
+        One row per film: a rewatch that added a rating must not give the film
+        two votes in the S0 centroid, so the most recent rating wins.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT film_id, rating, liked, watched_date
+                FROM watch_event w
+                WHERE film_id IS NOT NULL
+                  AND rowid = (
+                    SELECT rowid FROM watch_event
+                    WHERE film_id = w.film_id AND film_id IS NOT NULL
+                    ORDER BY watched_date IS NULL, watched_date DESC, rowid DESC
+                    LIMIT 1
+                  )
+                """
+            ).fetchall()
+        return [
+            {
+                "film_id": int(r["film_id"]),
+                "rating": r["rating"],
+                "liked": bool(r["liked"]),
+                "watched_date": r["watched_date"],
+            }
+            for r in rows
+        ]
+
+    def recent_watches(self, limit: int = 5) -> list[dict]:
+        """Most recently watched films that resolved to an artifact film id.
+
+        Ordered by watch date (undated rows last, by insertion), which is what
+        "my last N films" means; `watched_date` is ISO so string order is date
+        order.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT film_id, slug, title, watched_date, rating
+                FROM watch_event
+                WHERE film_id IS NOT NULL
+                ORDER BY watched_date IS NULL, watched_date DESC, rowid DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+        return [
+            {
+                "film_id": int(r["film_id"]),
+                "slug": r["slug"],
+                "title": r["title"],
+                "watched_date": r["watched_date"],
+                "rating": r["rating"],
+            }
+            for r in rows
+        ]
+
+    def add_to_history(self, film_id: int, slug: str, title: str) -> None:
+        """Record a film as seen (drives `reject_seen_it` masking)."""
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO watch_event (film_id, slug, title, source)
+                VALUES (?,?,?,'feedback')
+                ON CONFLICT(slug, ifnull(watched_date,''), ifnull(rating,-1)) DO NOTHING
+                """,
+                (film_id, slug, title),
+            )
+            self._conn.commit()
+
+    def append_feedback(self, fb: FeedbackEvent) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO rl_trajectory (film_id, feedback_type, query_id, reward, note)
+                VALUES (?,?,?,?,?)
+                """,
+                (fb.film_id, fb.feedback_type, fb.query_id, fb.reward, fb.note),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def policy_vector(self) -> np.ndarray | None:
+        """The learned user vector, or None before the first policy update."""
+        with self._lock:
+            row = self._conn.execute("SELECT vector FROM policy_state WHERE id=1").fetchone()
+        if row is None:
+            return None
+        return np.frombuffer(row["vector"], dtype=np.float64)
+
+    def set_policy_vector(self, vec: np.ndarray, temp: float, updates: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO policy_state (id, vector, exploration_temp, update_count, updated_at)
+                VALUES (1, ?, ?, ?, datetime('now'))
+                ON CONFLICT(id) DO UPDATE SET
+                  vector=excluded.vector,
+                  exploration_temp=excluded.exploration_temp,
+                  update_count=excluded.update_count,
+                  updated_at=excluded.updated_at
+                """,
+                (np.asarray(vec, dtype=np.float64).tobytes(), float(temp), int(updates)),
+            )
+            self._conn.commit()
+
+    def record_unresolved(self, slug: str, title: str, year: int | None) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO unresolved_film (slug, title, year, last_seen)
+                VALUES (?,?,?,datetime('now'))
+                ON CONFLICT(slug) DO UPDATE SET
+                  seen_count = unresolved_film.seen_count + 1,
+                  last_seen = datetime('now')
+                """,
+                (slug, title, year),
+            )
+            self._conn.commit()
+
+    def record_ingest_run(
+        self, source: str, params: dict[str, object], counts: IngestCounts
+    ) -> None:
+        import json
+
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO ingest_run (source, params, started_at, finished_at, counts)
+                VALUES (?,?,datetime('now'),datetime('now'),?)
+                """,
+                (source, json.dumps(params), json.dumps(counts.__dict__)),
+            )
+            self._conn.commit()
+
+    def tmdb_cache_get(self, key: str, max_age_days: int = 90) -> str | None:
+        """Cached TMDB payload, or None when missing or older than `max_age_days`."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT payload, cached_at FROM tmdb_cache
+                WHERE key = ? AND cached_at >= datetime('now', ?)
+                """,
+                (key, f"-{int(max_age_days)} days"),
+            ).fetchone()
+        return row["payload"] if row else None
+
+    def tmdb_cache_put(self, key: str, payload: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO tmdb_cache (key, payload, cached_at)
+                VALUES (?,?,datetime('now'))
+                ON CONFLICT(key) DO UPDATE SET
+                  payload=excluded.payload, cached_at=excluded.cached_at
+                """,
+                (key, payload),
+            )
+            self._conn.commit()

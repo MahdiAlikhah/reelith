@@ -1,0 +1,186 @@
+"""Minimal PPO-style single-user policy: user vector, query blend, temperature.
+
+Deliberately swappable — `initialize_from_history / build_query / update` is the
+entire surface `mcp-server` depends on, so a V2 Stable-Baselines3 policy can
+replace this class without touching callers.
+
+Honest note on the "PPO" label: with one user and one action per step the clipped
+surrogate objective degenerates to the bounded additive move implemented here. The
+ratio/clip scaffolding is kept as explicit parameters so real batch PPO can slot in.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+import numpy as np
+
+ETA = 0.1
+EPS_CLIP = 0.2
+ALPHA_DEFAULT = 0.7
+TAU_BASE = 0.15
+TAU_FLOOR = 0.03
+TAU_DECAY_PER_ACCEPT = 10.0
+LIKED_ONLY_WEIGHT = 4.0
+UNRATED_WEIGHT = 1.0
+NEGATIVE_WEIGHT = 0.5
+
+
+class FeedbackType(StrEnum):
+    ACCEPT = "accept"
+    REJECT_DISLIKE = "reject_dislike"
+    REJECT_SEEN_IT = "reject_seen_it"
+
+
+@dataclass(frozen=True)
+class PolicyUpdateInfo:
+    feedback_type: str
+    update_count: int
+    temperature: float
+    cosine_to_action: float
+    step_norm: float
+
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    norm = float(np.linalg.norm(v))
+    return v if norm == 0.0 else v / norm
+
+
+class Policy:
+    """The learned user vector `s_t` plus its exploration temperature."""
+
+    def __init__(self, dim: int, state) -> None:
+        if dim <= 0:
+            raise ValueError(f"dim must be positive, got {dim}")
+        self.dim = dim
+        self._state = state
+        stored = state.policy_vector()
+        if stored is not None:
+            if stored.shape[0] != dim:
+                raise ValueError(f"stored policy has dim {stored.shape[0]}, expected {dim}")
+            self._s = _unit(np.asarray(stored, dtype=np.float64))
+        else:
+            self._s = _unit(np.ones(dim, dtype=np.float64))
+        self._accepts = 0
+        self._updates = 0
+
+    # -- state -----------------------------------------------------------
+    @property
+    def vector(self) -> np.ndarray:
+        return self._s.copy()
+
+    def initialize_from_history(self, rows, engine, weights=None) -> None:
+        """S₀ from the watch history; flat centroid when nothing is rated.
+
+        Spec §4: unrated+unliked history uses an unweighted (flat) geometric
+        centroid. A mixed history weights each row: rating if rated, 4.0 if
+        liked-only, else 1.0.
+        """
+        rows = list(rows)
+        if not rows:
+            raise ValueError("cannot initialize from an empty history")
+        if weights is None:
+            weights = [UNRATED_WEIGHT] * len(rows)
+        if len(weights) != len(rows):
+            raise ValueError(f"{len(weights)} weights for {len(rows)} rows")
+
+        computed = (
+            engine.centroid(rows, None) if _is_flat(weights) else engine.centroid(rows, weights)
+        )
+        self._s = _unit(np.asarray(computed, dtype=np.float64))
+        self._persist()
+
+    def build_query(
+        self,
+        pos_rows,
+        neg_rows,
+        engine=None,
+        alpha: float = ALPHA_DEFAULT,
+        pos_vecs=None,
+        neg_vecs=None,
+    ):
+        """Blend anchor positives/negatives with the learned user vector.
+
+        `engine` is optional: pass it to use real film vectors. `pos_vecs`/
+        `neg_vecs` carry synthetic (imputed) anchor vectors, which have no row.
+        Without an engine and without synthetic vectors, `s_t` is returned.
+        """
+        pos_rows = list(pos_rows or [])
+        neg_rows = list(neg_rows or [])
+        pos_vecs = [np.asarray(v, dtype=np.float64) for v in (pos_vecs or [])]
+        neg_vecs = [np.asarray(v, dtype=np.float64) for v in (neg_vecs or [])]
+
+        if engine is None and not pos_vecs and not neg_vecs:
+            return _unit(self._s).astype(np.float32).tolist()
+
+        pos_parts = list(pos_vecs)
+        neg_parts = list(neg_vecs)
+        if engine is not None and pos_rows:
+            pos_parts.append(np.asarray(engine.centroid(pos_rows, None), dtype=np.float64))
+        if engine is not None and neg_rows:
+            neg_parts.append(np.asarray(engine.centroid(neg_rows, None), dtype=np.float64))
+
+        if not pos_parts and not neg_parts:
+            return _unit(self._s).astype(np.float32).tolist()
+
+        merged = [*pos_parts, *(-NEGATIVE_WEIGHT * v for v in neg_parts)]
+        anchor = _unit(np.sum(merged, axis=0))
+        blended = alpha * anchor + (1.0 - alpha) * _unit(self._s)
+        return _unit(blended).astype(np.float32).tolist()
+
+    def temperature(self) -> float:
+        """τ_t = max(0.03, 0.15 · exp(−n_accept/10)); starts hot, decays."""
+        return max(TAU_FLOOR, TAU_BASE * np.exp(-self._accepts / TAU_DECAY_PER_ACCEPT))
+
+    def update(self, film_row, film_vec, feedback_type) -> PolicyUpdateInfo:
+        """Apply one feedback event. Trajectory row is written before the move."""
+        fb = FeedbackType(feedback_type)
+        e_a = _unit(np.asarray(film_vec, dtype=np.float64))
+        if e_a.shape[0] != self.dim:
+            raise ValueError(f"action vector has dim {e_a.shape[0]}, expected {self.dim}")
+
+        before = self._s.copy()
+        cosine_before = float(np.dot(e_a, before))
+
+        if fb is FeedbackType.ACCEPT:
+            step = _unit(e_a - before)
+            # clip the step so no single accept can dominate (bounded move)
+            scale = min(ETA, EPS_CLIP)
+            self._s = _unit(before + scale * step)
+            self._accepts += 1
+        elif fb is FeedbackType.REJECT_DISLIKE:
+            away = _unit(before - e_a)
+            self._s = _unit(before + ETA * away)
+        # REJECT_SEEN_IT: no vector change; masking is the caller's job.
+
+        self._updates += 1
+        self._persist()
+        return PolicyUpdateInfo(
+            feedback_type=fb.value,
+            update_count=self._updates,
+            temperature=self.temperature(),
+            cosine_to_action=cosine_before,
+            step_norm=float(np.linalg.norm(self._s - before)),
+        )
+
+    # -- persistence -----------------------------------------------------
+    def _persist(self) -> None:
+        self._state.set_policy_vector(self._s, self.temperature(), self._updates)
+
+
+def _is_flat(weights) -> bool:
+    return all(w == UNRATED_WEIGHT for w in weights)
+
+
+def history_weights(ratings: list[float | None], liked: list[bool]) -> list[float]:
+    """Per-row S₀ weights: rating if rated, 4.0 if liked-only, else 1.0."""
+    out = []
+    for rating, is_liked in zip(ratings, liked, strict=True):
+        if rating is not None:
+            out.append(float(rating))
+        elif is_liked:
+            out.append(LIKED_ONLY_WEIGHT)
+        else:
+            out.append(UNRATED_WEIGHT)
+    return out

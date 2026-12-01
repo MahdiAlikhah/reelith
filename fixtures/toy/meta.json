@@ -1,0 +1,8 @@
+{
+  "clusters": 8,
+  "dataset": "synthetic-toy",
+  "dim": 64,
+  "note": "deterministic test fixture; not real film data",
+  "per_cluster": 25,
+  "seed": 20261130
+}

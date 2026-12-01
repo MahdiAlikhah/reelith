@@ -1,0 +1,123 @@
+"""Normalized ingest models shared by the zip and scraper paths.
+
+Both paths must produce identical `WatchEvent` rows for the same film, so the
+conversion logic lives here rather than in either reader.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from reelith.state import WatchEvent
+
+SLUG_RE = re.compile(r"/film/([^/?#]+)")
+
+
+def slug_from_uri(uri: str) -> str | None:
+    """`https://letterboxd.com/film/parasite-2019/` -> `parasite-2019`."""
+    if not uri:
+        return None
+    m = SLUG_RE.search(uri)
+    if m:
+        return m.group(1)
+    # Legacy behaviour kept: trailing path segment before a trailing slash.
+    parts = [p for p in uri.split("/") if p]
+    if parts and "film" in parts:
+        i = parts.index("film")
+        if i + 1 < len(parts):
+            return parts[i + 1]
+    return None
+
+
+def parse_rating(value: str | None) -> float | None:
+    """Letterboxd CSV ratings are 0.5..5.0; blank means unrated."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        rating = float(text)
+    except ValueError:
+        return None
+    return rating if 0.5 <= rating <= 5.0 else None
+
+
+def parse_year(value: str | int | None) -> int | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        year = int(float(text))
+    except ValueError:
+        return None
+    return year if 1870 <= year <= 2100 else None
+
+
+@dataclass(frozen=True)
+class RawEntry:
+    """One row as read from a source, before resolution."""
+
+    slug: str
+    title: str
+    year: int | None
+    rating: float | None = None
+    watched_date: str | None = None
+    liked: bool = False
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    source: str
+    counts: object  # state.IngestCounts
+    unresolved: list[str] = field(default_factory=list)
+
+    def summary(self) -> dict:
+        return {
+            "source": self.source,
+            "new": self.counts.new,
+            "total": self.counts.total,
+            "unresolved": len(self.unresolved),
+        }
+
+
+def to_watch_events(entries: list[RawEntry], film_ids: dict[str, int]) -> list[WatchEvent]:
+    """Convert raw entries into state rows, resolving slugs where possible."""
+    events: list[WatchEvent] = []
+    for e in entries:
+        events.append(
+            WatchEvent(
+                film_id=film_ids.get(e.slug),
+                slug=e.slug,
+                title=e.title,
+                year=e.year,
+                watched_date=e.watched_date,
+                rating=e.rating,
+                liked=e.liked,
+            )
+        )
+    return events
+
+
+def resolve_slugs(entries: list[RawEntry], artifact, state) -> tuple[dict[str, int], list[str]]:
+    """Map slugs to artifact film ids; record misses for later inspection."""
+    film_ids: dict[str, int] = {}
+    unresolved: list[str] = []
+    for e in entries:
+        film = artifact.by_slug(e.slug)
+        if film is None and e.title:
+            film = artifact.by_title(e.title, e.year)
+        if film is None:
+            unresolved.append(e.slug)
+            state.record_unresolved(e.slug, e.title, e.year)
+        else:
+            film_ids[e.slug] = film.film_id
+    return film_ids, unresolved
+
+
+def canonical_path(path: str | Path) -> Path:
+    return Path(path).expanduser()

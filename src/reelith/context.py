@@ -1,0 +1,81 @@
+"""Wiring: build the server's object graph once at startup, failing loudly."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from reelith import _engine
+from reelith.artifact import Artifact, ArtifactError
+from reelith.ingest.letterboxd_live import LetterboxdClient
+from reelith.oov import Resolver, TmdbClient
+from reelith.rl import Policy
+from reelith.state import StateStore
+
+DEFAULT_STATE_DB = "data/user_state.db"
+
+
+class StartupError(RuntimeError):
+    """Actionable misconfiguration; the message is shown to the user verbatim."""
+
+
+@dataclass
+class Context:
+    """Everything a tool call needs. One instance per process."""
+
+    artifact: Artifact
+    engine: _engine.Engine
+    state: StateStore
+    policy: Policy
+    resolver: Resolver
+
+    def close(self) -> None:
+        self.state.close()
+
+
+def build_context(
+    artifact_dir: str | Path | None = None,
+    state_db: str | Path | None = None,
+) -> Context:
+    explicit = artifact_dir or os.environ.get("REELITH_ARTIFACT_DIR")
+    if explicit:
+        artifact_dir = Path(explicit)
+    else:
+        # A bare install has no index; build one rather than dying on startup.
+        from reelith.bootstrap import build_if_missing
+
+        try:
+            artifact_dir = build_if_missing()
+        except RuntimeError as e:
+            raise StartupError(str(e)) from e
+    state_db = Path(state_db or os.environ.get("REELITH_STATE_DB", DEFAULT_STATE_DB))
+
+    try:
+        artifact = Artifact(artifact_dir)
+    except ArtifactError as e:
+        raise StartupError(
+            f"{e}\nBuild an artifact first, e.g.:\n"
+            f"  python -m reelith.prep build --dataset <hf-dataset> --outdir {artifact_dir}\n"
+            f"or use the committed test fixture: --artifact-dir fixtures/toy"
+        ) from e
+
+    try:
+        engine = _engine.Engine(
+            str(artifact_dir / "embeddings.bin"),
+            artifact.rows,
+            artifact.dim,
+            [f.hilbert_rank for f in artifact.films],
+        )
+    except (ValueError, RuntimeError) as e:
+        raise StartupError(f"cannot open the vector engine at {artifact_dir}: {e}") from e
+
+    try:
+        state = StateStore(state_db)
+    except Exception as e:
+        raise StartupError(f"cannot open the state database at {state_db}: {e}") from e
+
+    policy = Policy(artifact.dim, state)
+    tmdb = TmdbClient(state=state)
+    resolver = Resolver(artifact, engine, tmdb, letterboxd=LetterboxdClient())
+    return Context(artifact=artifact, engine=engine, state=state, policy=policy, resolver=resolver)

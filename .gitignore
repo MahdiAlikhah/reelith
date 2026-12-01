@@ -1,0 +1,26 @@
+# User data, artifacts, raw datasets — never committed.
+data/
+# Build output
+target/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+# Compiled extension
+*.pyd
+*.so
+# Tool caches kept in-workspace (sandbox cannot write %LOCALAPPDATA%/%TEMP%).
+.uv-cache/
+.pytest-tmp/
+tests/_tmp/
+# Scratch state from examples/quickstart.py
+.demo/
+# pytest's builtin tmp_path lands here under the sandbox; use the tmp_dir fixture.
+pytest-of-*/
+# Scratch output from one-off scripts (e.g. *-journey-<id>/). A 40MB artifact
+# reached a commit this way; this makes it a no-op instead of a 40MB mistake.
+*-journey-*/
+.cleanroom/
