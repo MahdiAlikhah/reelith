@@ -499,6 +499,22 @@ def main() -> None:
         raise SystemExit(f"reelith: {e}") from e
     set_context(ctx)
     try:
+        # A human in a terminal would otherwise see the index download and then
+        # wait forever: stdio serving blocks on stdin, which no one is writing.
+        # sys.stdin is None under pythonw, so it cannot be assumed to exist.
+        if sys.stdin is not None and sys.stdin.isatty():
+            print(
+                "reelith is an MCP server, not a command-line tool: it talks JSON-RPC\n"
+                "over stdin/stdout and waits to be driven by a client.\n"
+                "\n"
+                "Add it to your MCP client:\n"
+                '  { "mcpServers": { "reelith": { "command": "uvx", '
+                '"args": ["reelith"] } } }\n'
+                "\n"
+                "Run `reelith doctor` to check the install.",
+                file=sys.stderr,
+            )
+            return
         create_server().run("stdio")
     finally:
         ctx.close()

@@ -117,5 +117,34 @@ def test_server_main_routes_doctor(monkeypatch):
     assert called == [True]
 
 
+def test_server_main_explains_itself_on_a_terminal(tmp_dir, monkeypatch, capsys):
+    """Typing `reelith` in a shell used to download the index then hang forever.
+
+    stdio serving blocks on stdin, so a human sees nothing. It must print what it
+    is and how to wire it up instead.
+    """
+    import sys
+
+    import reelith.context as ctxmod
+    import reelith.server as srv
+
+    ctx = object()  # never touched: the TTY branch returns before serving
+    monkeypatch.setattr(sys, "argv", ["reelith"])
+    monkeypatch.setattr(ctxmod, "build_context", lambda *a, **k: ctx)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    started = []
+    monkeypatch.setattr(srv, "create_server", lambda: type(
+        "S", (), {"run": lambda self, mode: started.append(mode)}
+    )())
+
+    srv.main()
+
+    assert started == [], "must not block on stdin when a human is watching"
+    err = capsys.readouterr().err
+    assert "MCP server" in err
+    assert "mcpServers" in err
+    assert "doctor" in err
+
+
 def test_bootstrap_files_are_what_doctor_expects():
     assert bootstrap.BUNDLE_FILES == ("embeddings.bin", "films.sidecar.parquet", "meta.json")
