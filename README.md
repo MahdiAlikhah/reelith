@@ -20,7 +20,7 @@ your mood
    │
    ▼
 client LLM (BYO: Claude Desktop, ...)      ← semantic router, no recommendations of its own
-   │  MCP over stdio, three tools
+   │  MCP over stdio, five tools
    ▼
 Python MCP server  ──────────────┐
    │                             │
@@ -229,18 +229,25 @@ See **[docs/client-config.md](docs/client-config.md)**. Short version: register
 paste **[docs/SYSTEM-PROMPT.md](docs/SYSTEM-PROMPT.md)** into the client's custom
 instructions.
 
-## The three tools
+## The tools
 
 | Tool | Purpose |
 |---|---|
 | `ingest_letterboxd_data(username \| local_zip_path)` | Load history from a public profile or export zip. Exactly one argument. |
 | `query_embedding_space(positive_anchor_movies, ...)` | Recommend films near the anchors. Supports `k`, negatives, director/year/runtime filters, `include_watched`. |
 | `record_rl_feedback(movie_id, feedback_type)` | `accept` / `reject_dislike` / `reject_seen_it`. |
+| `get_watch_history(limit)` | What the user watched, when, and their rating. Newest first. |
+| `get_index_info()` | Index size and how many films carry each metadata field. |
 
 Anchors are film titles, not moods — the client LLM supplies the semantics. Titles
 outside the local index come back in `missing_anchors` with a reason
 (`no_api_key`, `no_tmdb_result`, `no_proxy`, `network`) so the client can say so
 honestly instead of guessing.
+
+`get_watch_history` and `get_index_info` are read-only tools rather than
+resources: MCP clients that surface only *tools* cannot read a resource, and a
+client that had to open the SQLite file to answer "what did I watch last week?"
+was doing archaeology instead of asking.
 
 ## Prompts and resources
 
@@ -265,7 +272,7 @@ not zero — the ratings dump does not include them.
 
 ```
 src/reelith/
-  server.py      MCP server, three tools
+  server.py      MCP server, five tools
   context.py     startup wiring: artifact, engine, state, policy, resolver
   prompts.py     the system prompt (canonical copy)
   artifact.py    artifact loading

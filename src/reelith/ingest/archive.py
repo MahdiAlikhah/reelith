@@ -134,6 +134,6 @@ def ingest_from_zip(zip_path: str | Path, *, state, artifact) -> IngestResult:
     unique = list(deduped.values())
 
     film_ids, unresolved = resolve_slugs(unique, artifact, state)
-    counts = state.upsert_watch_events(to_watch_events(unique, film_ids))
+    counts = state.upsert_watch_events(to_watch_events(unique, film_ids, "zip"))
     state.record_ingest_run("zip", {"path": path.name}, counts)
     return IngestResult(source="zip", counts=counts, unresolved=unresolved)

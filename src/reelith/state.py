@@ -239,6 +239,39 @@ class StateStore:
             for r in rows
         ]
 
+    def watch_history(self, limit: int = 50) -> list[dict]:
+        """Recent watches with full detail, newest first.
+
+        Unlike `recent_watches`, unresolved films are included: a film the user
+        watched but the index never saw is still part of their history, and
+        hiding it would make the history a lie. `film_id` is None for those.
+
+        One row per film per watch (rewatches are separate events), ordered by
+        watch date with undated rows last.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT film_id, slug, title, year, watched_date, rating, liked
+                FROM watch_event
+                ORDER BY watched_date IS NULL, watched_date DESC, rowid DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+        return [
+            {
+                "film_id": r["film_id"],
+                "slug": r["slug"],
+                "title": r["title"],
+                "year": r["year"],
+                "watched_date": r["watched_date"],
+                "rating": r["rating"],
+                "liked": bool(r["liked"]),
+            }
+            for r in rows
+        ]
+
     def add_to_history(self, film_id: int, slug: str, title: str) -> None:
         """Record a film as seen (drives `reject_seen_it` masking)."""
         with self._lock:

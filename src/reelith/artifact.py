@@ -113,15 +113,16 @@ class Artifact:
     def by_slug(self, slug: str) -> Film | None:
         return self._slug_index().get(slug.lower())
 
+    def by_film_id(self, film_id: int) -> Film | None:
+        """One film by its id — the id `query_embedding_space` hands out."""
+        return self._id_index().get(int(film_id))
+
     def by_title(self, title: str, year: int | None = None) -> Film | None:
         key = normalize_title(title)
         candidates = self._title_index().get(key, [])
         if not candidates:
             # Fall back to a prefix match so "Alien" finds "Alien (1979)".
-            for k, films in self._title_index().items():
-                if k.startswith(key):
-                    candidates = films
-                    break
+            candidates = self._prefix_candidates(key)
         if not candidates:
             return None
         if year is not None:
@@ -138,10 +139,46 @@ class Artifact:
             return candidates[0]
         return candidates[0]
 
+    def fuzzy_title(self, title: str, cutoff: float = 0.9) -> Film | None:
+        """Closest title by normalized similarity, or None.
+
+        Uses difflib's C-level `get_close_matches` over the normalized-title
+        keys instead of scoring every film: 138k titles took ~1.5 s per anchor,
+        this is ~40 ms.
+
+        Two tie-breaks matter. `get_close_matches` orders equal scores by
+        string, but the full scan this replaces kept the first best-scoring
+        title in insertion order; and it only returns the top `n`, so a wide
+        tie can hide the earlier title. Both are re-resolved here to keep the
+        same answer as the original scan.
+        """
+        import difflib
+
+        target = normalize_title(title)
+        if not target:
+            return None
+        index = self._title_index()
+        # n must cover the whole tie set, so take every candidate above the
+        # cutoff and pick among them.
+        matches = difflib.get_close_matches(target, index, n=len(index), cutoff=cutoff)
+        if not matches:
+            return None
+        pos = self._title_pos()
+        best = max(
+            matches,
+            key=lambda k: (difflib.SequenceMatcher(None, target, k).ratio(), -pos[k]),
+        )
+        return index[best][0] if index[best] else None
+
     def _slug_index(self) -> dict[str, Film]:
         if not hasattr(self, "_slugs"):
             self._slugs = {f.slug.lower(): f for f in self.films}
         return self._slugs
+
+    def _id_index(self) -> dict[int, Film]:
+        if not hasattr(self, "_ids"):
+            self._ids = {f.film_id: f for f in self.films}
+        return self._ids
 
     def _title_index(self) -> dict[str, list[Film]]:
         if not hasattr(self, "_titles"):
@@ -150,6 +187,41 @@ class Artifact:
                 idx.setdefault(normalize_title(f.title), []).append(f)
             self._titles = idx
         return self._titles
+
+    def _sorted_title_keys(self) -> list[str]:
+        if not hasattr(self, "_sorted_keys"):
+            self._sorted_keys = sorted(self._title_index())
+        return self._sorted_keys
+
+    def _title_pos(self) -> dict[str, int]:
+        """Insertion position of each normalized title (first appearance).
+
+        The cache attribute is named `_positions`, not `_title_pos`: an
+        attribute with the same name as the method would shadow it, and
+        `hasattr` would then always be true.
+        """
+        if not hasattr(self, "_positions"):
+            self._positions = {k: i for i, k in enumerate(self._title_index())}
+        return self._positions
+
+    def _prefix_candidates(self, key: str) -> list[Film]:
+        """Films whose normalized title starts with `key`.
+
+        The original scanned every title and kept the first prefix hit in
+        insertion order; bisect over the sorted keys finds the same candidates
+        in O(log n) instead of O(138k) per lookup. Normalized titles are
+        [a-z0-9] only, so `key + "\\uffff"` bounds the range above it.
+        """
+        import bisect
+
+        keys = self._sorted_title_keys()
+        lo = bisect.bisect_left(keys, key)
+        hi = bisect.bisect_left(keys, key + "\uffff")
+        if lo >= hi:
+            return []
+        pos = self._title_pos()
+        best = min(keys[lo:hi], key=lambda k: pos[k])
+        return self._title_index()[best]
 
     def rows_matching(
         self,

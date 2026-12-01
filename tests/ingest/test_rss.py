@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from reelith.ingest.rss import RssError, parse_rss
@@ -84,5 +86,66 @@ def test_recent_watches_orders_newest_first_and_drops_unresolved(tmp_dir):
         got = [r["film_id"] for r in state.recent_watches(3)]
         assert got == [1, 2, 3]
         assert all(r["film_id"] is not None for r in state.recent_watches(3))
+    finally:
+        state.close()
+
+
+def test_watch_history_keeps_unresolved_films(tmp_dir):
+    """A watched film the index never saw is still part of the history."""
+    state = StateStore(tmp_dir / "h.db")
+    try:
+        state.upsert_watch_events(
+            [
+                WatchEvent(film_id=1, slug="a", title="A", watched_date="2024-05-01", rating=4.0),
+                WatchEvent(film_id=None, slug="x", title="X", watched_date="2024-06-01"),
+            ]
+        )
+        rows = state.watch_history(10)
+        assert [r["title"] for r in rows] == ["X", "A"]
+        assert rows[0]["film_id"] is None
+        assert rows[1]["rating"] == 4.0
+    finally:
+        state.close()
+
+
+def test_watch_history_honors_limit(tmp_dir):
+    state = StateStore(tmp_dir / "l.db")
+    try:
+        state.upsert_watch_events(
+            [
+                WatchEvent(film_id=i, slug=f"s{i}", title=f"T{i}", watched_date="2024-01-01")
+                for i in range(5)
+            ]
+        )
+        assert len(state.watch_history(2)) == 2
+    finally:
+        state.close()
+
+
+def test_rss_ingest_records_its_own_source(tmp_dir, monkeypatch):
+    """SPEC §7.7 requires the ingest path on every watch event."""
+    from reelith.ingest import rss as rss_mod
+
+    class FakeFetch:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def get(self, url):
+            return FEED
+
+    state = StateStore(tmp_dir / "r.db")
+    try:
+        from reelith.artifact import Artifact
+
+        artifact = Artifact("fixtures/toy")
+        asyncio.run(
+            rss_mod.ingest_from_rss("someone", state=state, artifact=artifact, fetch=FakeFetch())
+        )
+        with state._lock:
+            rows = state._conn.execute("SELECT DISTINCT source FROM watch_event").fetchall()
+        assert [r["source"] for r in rows] == ["rss"]
     finally:
         state.close()

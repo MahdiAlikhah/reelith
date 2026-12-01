@@ -14,3 +14,15 @@ from reelith import _engine
 def test_extension_imports():
     project = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())
     assert _engine.version() == project["project"]["version"]
+
+
+def test_server_advertises_the_package_version():
+    """The MCP `serverInfo.version` must not drift from the released version.
+
+    It used to be a hardcoded "0.0.1" that nobody noticed for two releases.
+    """
+    from reelith.server import create_server
+
+    project = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())
+    assert create_server().version == project["project"]["version"]
+

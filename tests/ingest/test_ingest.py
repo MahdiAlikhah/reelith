@@ -194,6 +194,15 @@ def test_zip_missing_file_raises(tmp_dir, state):
         archive.ingest_from_zip(tmp_dir / "nope.zip", state=state, artifact=StubArtifact({}))
 
 
+def test_zip_records_its_own_source(tmp_dir, state):
+    """SPEC §7.7 requires the ingest path on every watch event."""
+    z = build_zip(tmp_dir / "src.zip")
+    archive.ingest_from_zip(z, state=state, artifact=StubArtifact({}))
+    with state._lock:
+        rows = state._conn.execute("SELECT DISTINCT source FROM watch_event").fetchall()
+    assert [r["source"] for r in rows] == ["zip"]
+
+
 # -- scraper parsing -------------------------------------------------------
 def test_parse_diary_page():
     rows = scraper.parse_diary_page(DIARY_PAGE_1)

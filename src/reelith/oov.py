@@ -7,7 +7,6 @@ the BYO LLM can act on (parametric-memory bypass).
 
 from __future__ import annotations
 
-import difflib
 import json
 import os
 from dataclasses import dataclass, field
@@ -246,16 +245,8 @@ class Resolver:
         if film is not None:
             return film.row
         # Fuzzy fallback at >= 0.9 against known titles.
-        target = normalize_title(title)
-        best_score = 0.0
-        best = None
-        for f in self._artifact.films:
-            score = difflib.SequenceMatcher(None, target, normalize_title(f.title)).ratio()
-            if score > best_score:
-                best_score, best = score, f
-        if best is not None and best_score >= FUZZY_THRESHOLD:
-            return best.row
-        return None
+        fuzzy = self._artifact.fuzzy_title(title, FUZZY_THRESHOLD)
+        return fuzzy.row if fuzzy is not None else None
 
     def _tmdb_meta(self, title: str, year: int | None) -> FilmMeta:
         if self._tmdb is None or not self._tmdb.has_key:

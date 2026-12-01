@@ -66,13 +66,15 @@ async def call_error(client: Client, name: str, **args) -> str:
     return result.content[0].text
 
 
-def test_lists_exactly_three_tools(client):
+def test_lists_exactly_the_expected_tools(client):
     async def go():
         async with client as c:
             tools = await c.list_tools()
             return sorted(t.name for t in tools.tools)
 
     assert run(go()) == [
+        "get_index_info",
+        "get_watch_history",
         "ingest_letterboxd_data",
         "query_embedding_space",
         "record_rl_feedback",
@@ -320,3 +322,149 @@ def test_full_flow(client):
     assert ing["new_events"] == 2
     assert len(q["results"]) == 5
     assert fb["policy_updated"] is True
+
+
+# -- get_watch_history ------------------------------------------------------
+def test_watch_history_is_empty_before_ingest(client):
+    async def go():
+        async with client as c:
+            return await call(c, "get_watch_history")
+
+    out = run(go())
+    assert out["entries"] == []
+    assert out["total_watched"] == 0
+
+
+def test_watch_history_returns_ingested_films_newest_first(client):
+    async def go():
+        async with client as c:
+            z = make_zip(client.tmp_dir / "hist.zip")
+            await call(c, "ingest_letterboxd_data", local_zip_path=str(z))
+            return await call(c, "get_watch_history")
+
+    out = run(go())
+    titles = [e["title"] for e in out["entries"]]
+    assert titles == ["Toy Film 001", "Toy Film 000"]
+    assert out["total_watched"] == 2
+    assert out["in_index"] == 2
+
+
+def test_watch_history_honors_limit(client):
+    async def go():
+        async with client as c:
+            z = make_zip(client.tmp_dir / "lim.zip")
+            await call(c, "ingest_letterboxd_data", local_zip_path=str(z))
+            return await call(c, "get_watch_history", limit=1)
+
+    out = run(go())
+    assert len(out["entries"]) == 1
+    assert out["limit"] == 1
+
+
+def test_watch_history_rejects_bad_limit(client):
+    async def go():
+        async with client as c:
+            return await call_error(c, "get_watch_history", limit=0)
+
+    assert "limit must be positive" in run(go())
+
+
+def test_watch_history_keeps_films_the_index_does_not_know(client):
+    """An unresolvable watch is still a watch: hiding it would lie about it."""
+
+    async def go():
+        async with client as c:
+            ctx = client.ctx
+            from reelith.state import WatchEvent
+
+            ctx.state.upsert_watch_events(
+                [WatchEvent(film_id=None, slug="mystery-2026", title="Mystery Film")]
+            )
+            return await call(c, "get_watch_history")
+
+    out = run(go())
+    assert [e["title"] for e in out["entries"]] == ["Mystery Film"]
+    assert out["entries"][0]["film_id"] is None
+    assert out["in_index"] == 0
+
+
+# -- get_index_info ---------------------------------------------------------
+def test_index_info_reports_the_loaded_index(client):
+    async def go():
+        async with client as c:
+            return await call(c, "get_index_info")
+
+    out = run(go())
+    assert out["films"] == 200
+    assert out["dim"] == 64
+    assert out["watched_in_history"] == 0
+    coverage = out["filter_coverage"]
+    assert coverage["total"] == 200
+    assert coverage["year"] == 200
+
+
+def test_index_info_filter_coverage_exposes_empty_fields(client):
+    """A filter over an unpopulated field must be visible before it is used."""
+
+    async def go():
+        async with client as c:
+            return await call(c, "get_index_info")
+
+    out = run(go())
+    coverage = out["filter_coverage"]
+    # The toy fixture fills every metadata field.
+    assert coverage["director"] == 200
+    assert coverage["runtime_minutes"] == 200
+    assert coverage["genres"] == 200
+
+
+def test_query_explains_a_filter_that_matches_nothing(client):
+    """A filter no film satisfies says so instead of returning an empty list."""
+
+    async def go():
+        async with client as c:
+            return await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Toy Film 000"],
+                k=3,
+                year_min=3000,
+            )
+
+    out = run(go())
+    assert out["results"] == []
+    assert "no film" in out["filter_note"]
+
+
+def test_filter_coverage_note_names_unsupported_fields():
+    """The bundled index carries no director/runtime data; say which filter died."""
+
+    from reelith.server import _filter_coverage_note
+
+    class StubCtx:
+        class artifact:
+            films = (type("F", (), {"director": None, "runtime_minutes": None}),)
+
+    note = _filter_coverage_note(StubCtx(), director="ridley scott", runtime_max_minutes=120)
+    assert "director" in note
+    assert "runtime_minutes" in note
+
+    # A filter the index can support produces no note.
+    class PopulatedCtx:
+        class artifact:
+            films = (type("F", (), {"director": "Ridley Scott", "runtime_minutes": 120}),)
+
+    assert (
+        _filter_coverage_note(PopulatedCtx(), director="ridley scott", runtime_max_minutes=120)
+        == ""
+    )
+
+
+def test_query_filter_note_is_empty_without_filters(client):
+    async def go():
+        async with client as c:
+            return await call(
+                c, "query_embedding_space", positive_anchor_movies=["Toy Film 000"], k=3
+            )
+
+    assert run(go())["filter_note"] == ""

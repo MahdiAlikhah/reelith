@@ -85,8 +85,14 @@ class IngestResult:
         }
 
 
-def to_watch_events(entries: list[RawEntry], film_ids: dict[str, int]) -> list[WatchEvent]:
-    """Convert raw entries into state rows, resolving slugs where possible."""
+def to_watch_events(
+    entries: list[RawEntry], film_ids: dict[str, int], source: str = "zip"
+) -> list[WatchEvent]:
+    """Convert raw entries into state rows, resolving slugs where possible.
+
+    `source` is the ingest path that produced the row ('zip' | 'scrape' | 'rss').
+    SPEC §7.7 requires recording ingest provenance on every watch event.
+    """
     events: list[WatchEvent] = []
     for e in entries:
         events.append(
@@ -98,6 +104,7 @@ def to_watch_events(entries: list[RawEntry], film_ids: dict[str, int]) -> list[W
                 watched_date=e.watched_date,
                 rating=e.rating,
                 liked=e.liked,
+                source=source,
             )
         )
     return events

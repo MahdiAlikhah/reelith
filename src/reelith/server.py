@@ -16,6 +16,7 @@ from typing import TypedDict
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 
+from reelith import __version__
 from reelith.context import Context, StartupError, build_context
 from reelith.ingest import archive as archive_mod
 from reelith.ingest import rss as rss_mod
@@ -63,12 +64,39 @@ class QueryResult(TypedDict):
     missing_anchors: list[MissingAnchor]
     region_size: int
     mode: str
+    filter_note: str
 
 
 class FeedbackResult(TypedDict):
     policy_updated: bool
     exploration_temperature: float
     update_count: int
+
+
+class HistoryEntry(TypedDict):
+    film_id: int | None
+    slug: str
+    title: str
+    year: int | None
+    watched_date: str | None
+    rating: float | None
+    liked: bool
+
+
+class HistoryResult(TypedDict):
+    entries: list[HistoryEntry]
+    total_watched: int
+    in_index: int
+    limit: int
+
+
+class IndexInfo(TypedDict):
+    films: int | None
+    dim: int | None
+    ratings: int | None
+    source: str | None
+    watched_in_history: int
+    filter_coverage: dict[str, int]
 
 
 _context: Context | None = None
@@ -90,7 +118,7 @@ def set_context(ctx: Context | None) -> None:
 def create_server() -> MCPServer:
     server = MCPServer(
         name="reelith",
-        version="0.0.1",
+        version=__version__,
         instructions=SYSTEM_PROMPT,
         # The tool set is fixed for the process lifetime, so we never emit
         # list-changed notifications. Without this the server advertises
@@ -143,10 +171,9 @@ def _register_resources(server: MCPServer) -> None:
     )
     def history() -> str:
         ctx = _ctx()
-        by_id = {f.film_id: f for f in ctx.artifact.films}
         rows = []
         for event in ctx.state.rated_history():
-            film = by_id.get(event["film_id"])
+            film = ctx.artifact.by_film_id(event["film_id"])
             rows.append(
                 {
                     "film_id": event["film_id"],
@@ -192,8 +219,7 @@ def _register_resources(server: MCPServer) -> None:
 
 
 def _register_prompts(server: MCPServer) -> None:
-    """The two jobs a user starts rather than the model.
-    """
+    """The two jobs a user starts rather than the model."""
 
     @server.prompt(
         name="recommend",
@@ -286,6 +312,9 @@ def _register(server: MCPServer) -> None:
 
         Anchors are film titles you name yourself from the user's mood — never
         mood words. `missing_anchors` lists titles outside the local index.
+
+        `director` and `runtime_max_minutes` need metadata the index may not
+        carry; `filter_note` explains a filter that matched nothing.
         """
         ctx = _ctx()
         if not positive_anchor_movies:
@@ -305,6 +334,7 @@ def _register(server: MCPServer) -> None:
                 "missing_anchors": missing[:MAX_MISSING_REPORTED],
                 "region_size": 0,
                 "mode": "none",
+                "filter_note": "",
             }
 
         query = ctx.policy.build_query(
@@ -312,7 +342,19 @@ def _register(server: MCPServer) -> None:
         )
 
         restrict = None
+        filter_note = ""
         if any(v is not None for v in (director, year_min, year_max, runtime_max_minutes)):
+            # A filter over a field the artifact does not carry would silently
+            # return nothing, which reads as "no such films exist". Say so.
+            filter_note = _filter_coverage_note(ctx, director, runtime_max_minutes)
+            if filter_note:
+                return {
+                    "results": [],
+                    "missing_anchors": missing[:MAX_MISSING_REPORTED],
+                    "region_size": 0,
+                    "mode": "filtered",
+                    "filter_note": filter_note,
+                }
             restrict = ctx.artifact.rows_matching(
                 director=director,
                 year_min=year_min,
@@ -325,6 +367,7 @@ def _register(server: MCPServer) -> None:
                     "missing_anchors": missing[:MAX_MISSING_REPORTED],
                     "region_size": 0,
                     "mode": "filtered",
+                    "filter_note": "no film in the index matches those filters",
                 }
 
         exclude = []
@@ -365,6 +408,7 @@ def _register(server: MCPServer) -> None:
             "missing_anchors": missing[:MAX_MISSING_REPORTED],
             "region_size": min(k, len(pos_rows) + len(neg_rows)) or 0,
             "mode": "sample",
+            "filter_note": filter_note,
         }
 
     @server.tool(structured_output=True)
@@ -387,7 +431,7 @@ def _register(server: MCPServer) -> None:
                 f"unknown feedback_type {feedback_type!r}; expected one of {valid}"
             ) from None
 
-        film = next((f for f in ctx.artifact.films if f.film_id == movie_id), None)
+        film = ctx.artifact.by_film_id(movie_id)
         if film is None:
             raise ToolError(
                 f"movie_id {movie_id} is not in the local index; "
@@ -411,6 +455,76 @@ def _register(server: MCPServer) -> None:
             "exploration_temperature": round(info.temperature, 4),
             "update_count": info.update_count,
         }
+
+    @server.tool(structured_output=True)
+    async def get_watch_history(limit: int = 20) -> HistoryResult:
+        """Read the user's watch history: what they watched, when, and their rating.
+
+        Newest first. `limit` caps how many entries come back (default 20).
+
+        Films the local index does not know are still listed, with `film_id`
+        null: they were watched, they just cannot anchor a recommendation.
+        """
+        ctx = _ctx()
+        if limit <= 0:
+            raise ToolError(f"limit must be positive, got {limit}")
+        entries = ctx.state.watch_history(limit)
+        total = len(ctx.state.watched_film_ids())
+        return {
+            "entries": entries,
+            "total_watched": total,
+            "in_index": sum(1 for e in entries if e["film_id"] is not None),
+            "limit": limit,
+        }
+
+    @server.tool(structured_output=True)
+    async def get_index_info() -> IndexInfo:
+        """Describe the loaded vector index and how far the metadata filters reach.
+
+        Use this before promising a filter: `filter_coverage` counts how many
+        films actually carry each field, so a filter over an empty field is
+        visible before it silently returns nothing.
+        """
+        ctx = _ctx()
+        meta = ctx.artifact.meta()
+        films = ctx.artifact.films
+        return {
+            "films": len(films),
+            "dim": ctx.artifact.dim,
+            "ratings": meta.get("ratings"),
+            "source": meta.get("source") or meta.get("dataset"),
+            "watched_in_history": len(ctx.state.watched_film_ids()),
+            "filter_coverage": {
+                "year": sum(1 for f in films if f.year is not None),
+                "runtime_minutes": sum(1 for f in films if f.runtime_minutes is not None),
+                "director": sum(1 for f in films if f.director is not None),
+                "genres": sum(1 for f in films if f.genres),
+                "total": len(films),
+            },
+        }
+
+
+def _filter_coverage_note(
+    ctx: Context, director: str | None, runtime_max_minutes: int | None
+) -> str:
+    """Explain a filter that the artifact cannot support, or "".
+
+    The bundled index carries `year` for a minority of films and no
+    `director`/`runtime_minutes` at all, so filtering on those fields yields
+    zero rows for a reason that has nothing to do with the user's taste.
+    """
+    films = ctx.artifact.films
+    unsupported = []
+    if director is not None and not any(f.director for f in films):
+        unsupported.append("director")
+    if runtime_max_minutes is not None and not any(f.runtime_minutes for f in films):
+        unsupported.append("runtime_minutes")
+    if not unsupported:
+        return ""
+    return (
+        f"this index carries no {' or '.join(unsupported)} data, so that filter "
+        "matches nothing; drop it and filter by year instead"
+    )
 
 
 def _resolve_titles(ctx: Context, titles: list[str]):
@@ -451,7 +565,6 @@ def split_title_year(text: str) -> tuple[str, int | None]:
     return (text or "").strip(), None
 
 
-
 def _unresolved_payload(ctx: Context, slugs: list[str]) -> list[dict]:
     """Report unresolved slugs with whatever metadata the ingest captured."""
     out = []
@@ -472,9 +585,8 @@ def _initialize_policy(ctx: Context, result) -> bool:
     rows = []
     ratings = []
     liked = []
-    by_id = {f.film_id: f for f in ctx.artifact.films}
     for event in ctx.state.rated_history():
-        film = by_id.get(event["film_id"])
+        film = ctx.artifact.by_film_id(event["film_id"])
         if film is None:
             continue
         rows.append(film.row)

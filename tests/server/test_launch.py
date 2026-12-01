@@ -66,6 +66,8 @@ def test_works_with_scrubbed_env(tmp_dir, reelith_exe):
     replies = messages(launch(payload, env, reelith_exe))
     tools = [t["name"] for t in replies[2]["result"]["tools"]]
     assert sorted(tools) == [
+        "get_index_info",
+        "get_watch_history",
         "ingest_letterboxd_data",
         "query_embedding_space",
         "record_rl_feedback",

@@ -49,6 +49,39 @@ def test_lookup_by_slug_and_title(toy):
     assert toy.by_slug("nope") is None
 
 
+def test_lookup_by_film_id(toy):
+    f = toy.by_slug("toy-film-000")
+    assert toy.by_film_id(f.film_id) == f
+    assert toy.by_film_id(999999) is None
+
+
+def test_prefix_lookup_finds_a_longer_title(toy):
+    """A partial title must still find the film it prefixes."""
+    hit = toy.by_title("Toy Film 00")
+    assert hit is not None
+    assert hit.title.startswith("Toy Film 00")
+
+
+def test_prefix_lookup_returns_none_when_nothing_matches(toy):
+    assert toy.by_title("Zzz") is None
+
+
+def test_fuzzy_title_finds_a_near_miss(toy):
+    hit = toy.fuzzy_title("Toy Film 00O")
+    assert hit is not None
+    assert hit.title.startswith("Toy Film 00")
+
+
+def test_fuzzy_title_picks_the_first_equal_scoring_title(toy):
+    """Ties resolve to the earliest title, not the alphabetically last one."""
+    hit = toy.fuzzy_title("Toy Film 00O")
+    assert hit.title == "Toy Film 000"
+
+
+def test_fuzzy_title_rejects_a_distant_miss(toy):
+    assert toy.fuzzy_title("Zzz Not A Film", 0.9) is None
+
+
 def test_normalize_title_ignores_case_and_punctuation():
     assert normalize_title("Amelie!") == normalize_title("amelie")
     assert normalize_title("Spider-Man: No Way Home") == normalize_title("spider man no way home")

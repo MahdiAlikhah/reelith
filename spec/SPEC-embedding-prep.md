@@ -23,8 +23,10 @@ data/artifacts/<name>/
 ```
 
 Loaded everywhere via `reelith.artifact.Artifact.load(dir)` — helpers:
-`row_for_film_id`, `by_slug`, `normalize_title` matching, `rows_for_filter(director,
-year_min, year_max, runtime_max)` (metadata filters are served here, in Python, from
+`row_for_film_id`, `by_slug`, `by_film_id`, `normalize_title` matching,
+`fuzzy_title` (≥ 0.9, via `difflib.get_close_matches` over the normalized-title
+keys — ~90 ms on the 138k-film index, against ~1.4 s for scoring every title),
+`rows_for_filter(director, year_min, year_max, runtime_max)` (metadata filters are served here, in Python, from
 the sidecar — never in Rust). The legacy prototype's bare 8-byte header
 (`[N, dim]`) is rejected: no existing artifact files exist to stay compatible with,
 and a magic+version prevents silently mmapping the wrong file.

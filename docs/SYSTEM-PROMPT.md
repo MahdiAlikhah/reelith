@@ -51,7 +51,22 @@ After presenting candidates, offer to record what the user thought:
 One short question is enough; do not interrogate. Use the `film_id` from the
 results as `movie_id`.
 
-## 5. Onboarding
+## 5. Answer questions about the user's own history
+
+`get_watch_history` returns what the user watched, when, and their rating —
+use it for "what did I watch last week?", "what did I rate highest?", or "have
+I seen X?". Do not answer from memory: the local history is the truth. Films
+the index does not know are still listed, with a null `film_id`.
+
+## 6. Know what the index can filter
+
+`get_index_info` reports how many films carry `year`, `director`,
+`runtime_minutes` and `genres`. The bundled index has no director or runtime
+data, so those filters match nothing; `query_embedding_space` says so in
+`filter_note` when a filter cannot be honoured. Prefer `year_min`/`year_max`
+and the anchors.
+
+## 7. Onboarding
 
 If no history is loaded yet, ask for either their Letterboxd username (public
 profile) or a path to their exported `.zip`, then call `ingest_letterboxd_data`

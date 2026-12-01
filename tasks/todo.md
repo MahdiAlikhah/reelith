@@ -307,3 +307,38 @@ that prove them.
 
 ### Checkpoint C4 ✅ PASSED — V1 complete
 - [ ] All SPEC.md §7.8 criteria verified; coverage bar met; human review of the whole build
+
+## Task 16: Usability pass — history as a tool, honest filters, fast lookups
+
+**Description:** A tool-only MCP client could not read the watch history (it
+lived only in the `reelith://history` resource), so answering "what did I watch
+last week?" meant opening `user_state.db` by hand. Two read-only tools close
+that gap: `get_watch_history` and `get_index_info`. The same pass fixed three
+measured defects found while profiling the real 138k-film index:
+
+- `watch_event.source` always said `zip` — the ingest path was never recorded
+  (SPEC §7.7 requires it). Now threaded through zip/scrape/rss.
+- `director` and `runtime_minutes` filters silently matched nothing: the
+  bundled index carries neither field. `query_embedding_space` now returns a
+  `filter_note` explaining it, and `get_index_info` reports the coverage.
+- The OOV fuzzy match scored all 138k titles with `difflib.SequenceMatcher`
+  (~1.4 s per anchor). `difflib.get_close_matches` over the normalized-title
+  keys does the same work in ~90 ms, with the original tie-break preserved.
+
+**Acceptance criteria:**
+- [x] `get_watch_history` returns the last N watches with ratings, unresolved
+      films included (film_id null)
+- [x] `get_index_info` reports index size and per-field metadata coverage
+- [x] `query_embedding_space` explains a filter that cannot be honoured
+- [x] Every ingest path records its own `source`
+- [x] Fuzzy lookup is ~15x faster and returns the same film as the old scan
+- [x] `uv run pytest -q` green; ruff clean; cargo test + clippy clean
+
+**Verification:**
+- [x] `uv run pytest -q && uv run ruff check . && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings`
+
+**Dependencies:** T13
+**Files likely touched:** `src/reelith/server.py`, `src/reelith/state.py`,
+`src/reelith/artifact.py`, `src/reelith/oov.py`, `src/reelith/ingest/models.py`,
+`src/reelith/prompts.py`, `spec/SPEC-mcp-server.md`, `docs/SYSTEM-PROMPT.md`
+**Estimated scope:** Medium

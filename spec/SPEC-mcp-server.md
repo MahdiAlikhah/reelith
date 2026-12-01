@@ -24,15 +24,37 @@ query_embedding_space(
   k: int = 10, director: str | None, year_min: int | None, year_max: int | None,
   runtime_max_minutes: int | None, include_watched: bool = False, seed: int | None)
   → {results: [{film_id, slug, title, year, score}],
-     missing_anchors: [{title, reason}], region_size, mode}
+     missing_anchors: [{title, reason}], region_size, mode, filter_note}
   Anchors are titles; resolution = Artifact + OOV resolver. Synthetic (imputed)
   anchors participate in the query vector. Unresolvable → missing_anchors.
   semantic_mood is REMOVED (decision 6b): moods are the LLM's job, expressed as anchors.
+  filter_note is "" when no filter was asked for; otherwise it explains a filter
+  the artifact cannot support (e.g. the bundled index has no director/runtime
+  data) or one that matched nothing.
 
 record_rl_feedback(movie_id: int,
   feedback_type: "accept" | "reject_seen_it" | "reject_dislike", note: str | None)
   → {policy_updated: bool, exploration_temperature, update_count}
+
+get_watch_history(limit: int = 20)
+  → {entries: [{film_id, slug, title, year, watched_date, rating, liked}],
+     total_watched, in_index, limit}
+  Newest first. Unresolved films are included with film_id null: a watch the
+  index never saw is still a watch, and hiding it would misreport the history.
+
+get_index_info()
+  → {films, dim, ratings, source, watched_in_history,
+     filter_coverage: {year, runtime_minutes, director, genres, total}}
+  filter_coverage counts how many films actually carry each metadata field, so
+  a filter over an unpopulated field is visible before it silently matches nothing.
 ```
+
+### Why history is also a tool, not only a resource
+
+`reelith://history` exposes the same data as a resource, but MCP clients that
+only surface *tools* cannot read it. A client that had to grep the SQLite file
+to answer "what did I watch last week?" spent 30k tokens doing it. The tool is
+the reachable path; the resource stays for clients that expose resources.
 
 ## System prompt (deliverable: `reelith/prompts.py::SYSTEM_PROMPT`, mirrored in docs/)
 

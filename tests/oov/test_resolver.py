@@ -83,6 +83,40 @@ def test_fuzzy_threshold_is_high():
     assert FUZZY_THRESHOLD >= 0.9
 
 
+def test_fuzzy_match_returns_the_same_film_as_a_full_scan(art):
+    """The fast path must agree with scoring every title.
+
+    The old implementation scanned all 138k titles with SequenceMatcher; the
+    replacement uses difflib.get_close_matches. They must pick the same film,
+    including which one wins a score tie.
+    """
+    import difflib
+
+    from reelith.artifact import normalize_title
+
+    for query in ("Toy Film 00O", "toy film 000", "Zzz Not A Film"):
+        target = normalize_title(query)
+        best_score, best = 0.0, None
+        for f in art.films:
+            score = difflib.SequenceMatcher(None, target, normalize_title(f.title)).ratio()
+            if score > best_score:
+                best_score, best = score, f
+        fast = art.fuzzy_title(query, FUZZY_THRESHOLD)
+        if best_score < FUZZY_THRESHOLD:
+            assert fast is None, f"{query}: fast path matched below the threshold"
+            continue
+        assert fast is not None
+        assert fast.film_id == best.film_id, f"{query}: tie-break differs"
+
+
+def test_fuzzy_match_below_threshold_returns_none(art):
+    assert art.fuzzy_title("Zzz Not A Film", FUZZY_THRESHOLD) is None
+
+
+def test_fuzzy_match_is_case_and_punctuation_insensitive(art):
+    assert art.fuzzy_title("toy film 000", FUZZY_THRESHOLD).film_id == 1000
+
+
 def test_empty_title_rejected(eng, art):
     r = Resolver(art, eng, FakeTmdb())
     with pytest.raises(MissingAnchorError) as e:

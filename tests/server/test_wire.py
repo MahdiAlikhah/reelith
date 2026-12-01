@@ -98,6 +98,8 @@ def test_tools_list_is_deterministic_and_complete(session):
         "ingest_letterboxd_data",
         "query_embedding_space",
         "record_rl_feedback",
+        "get_watch_history",
+        "get_index_info",
     ]
 
 
@@ -118,7 +120,13 @@ def test_successful_call_returns_conforming_structured_content(session):
     )["result"]
     assert result["resultType"] == "complete"
     structured = result["structuredContent"]
-    assert set(structured) == {"results", "missing_anchors", "region_size", "mode"}
+    assert set(structured) == {
+        "results",
+        "missing_anchors",
+        "region_size",
+        "mode",
+        "filter_note",
+    }
     assert len(structured["results"]) == 3
     # The text block must still carry the JSON, for clients that ignore structured.
     text = "".join(c["text"] for c in result["content"] if c["type"] == "text")
@@ -137,9 +145,9 @@ def test_tool_errors_arrive_as_is_error_results(session):
     assert "Unknown tool" in text
 
     # A bad argument is a tool execution error the model can retry on.
-    result = session.request(
-        "tools/call", {"name": "ingest_letterboxd_data", "arguments": {}}
-    )["result"]
+    result = session.request("tools/call", {"name": "ingest_letterboxd_data", "arguments": {}})[
+        "result"
+    ]
     assert result["isError"] is True
     assert "username" in result["content"][0]["text"]
 

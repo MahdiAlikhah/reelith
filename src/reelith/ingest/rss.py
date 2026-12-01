@@ -104,6 +104,6 @@ async def ingest_from_rss(
 
     entries = parse_rss(xml_text)
     film_ids, unresolved = resolve_slugs(entries, artifact, state)
-    counts = state.upsert_watch_events(to_watch_events(entries, film_ids))
+    counts = state.upsert_watch_events(to_watch_events(entries, film_ids, "rss"))
     state.record_ingest_run("rss", {"username": username}, counts)
     return IngestResult(source="rss", counts=counts, unresolved=unresolved)

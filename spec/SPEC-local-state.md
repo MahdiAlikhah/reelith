@@ -22,6 +22,8 @@ class StateStore:
     def __init__(self, db_path: str | Path = ":memory:") -> None          # opens/migrates
     def upsert_watch_events(self, events: Iterable[WatchEvent]) -> IngestCounts
     def watched_film_ids(self) -> set[int]                                  # mask contract
+    def recent_watches(self, limit: int = 5) -> list[dict]                   # resolved only
+    def watch_history(self, limit: int = 50) -> list[dict]                   # incl. unresolved
     def add_to_history(self, film_id: int, slug: str, title: str) -> None   # reject_seen_it
     def append_feedback(self, fb: FeedbackEvent) -> int                     # trajectory id
     def policy_vector(self) -> np.ndarray | None                            # unpacks f64 blob
@@ -29,6 +31,11 @@ class StateStore:
     def record_unresolved(self, slug: str, title: str, year: int | None) -> None
     def record_ingest_run(self, source: str, params: dict, counts: IngestCounts) -> None
 ```
+
+`recent_watches` and `watch_history` differ in one way that matters:
+`recent_watches` drops films with no `film_id` (they cannot anchor anything),
+while `watch_history` keeps them with `film_id` null. A film the user watched
+but the index never saw is still part of their history.
 
 Records: `WatchEvent(film_id, slug, title, year, watched_date, rating, liked, source)`,
 `FeedbackEvent(film_id, feedback_type, query_id, note)`, `IngestCounts(total, new, updated)`.
@@ -46,7 +53,7 @@ CREATE TABLE watch_event(
   watched_date TEXT,              -- ISO date; NULL when the film was only rated
   rating REAL,                     -- 0.5..5.0; NULL when only watched
   liked INTEGER NOT NULL DEFAULT 0,
-  source TEXT NOT NULL,            -- 'scrape' | 'zip' | 'feedback'
+  source TEXT NOT NULL,            -- 'scrape' | 'zip' | 'rss' | 'feedback'
   ingested_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE UNIQUE INDEX ux_watch_event
