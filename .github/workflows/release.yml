@@ -19,17 +19,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: ubuntu-latest, platform: linux-x86_64 }
-          - { runner: windows-latest, platform: windows-x86_64 }
-          # macOS: `macos-latest` is arm64; Intel needs an explicit -intel label.
-          # `macos-13` is retired, so it must not be used here.
-          - { runner: macos-15-intel, platform: macos-x86_64 }
-          - { runner: macos-latest, platform: macos-aarch64 }
+          - { runner: ubuntu-latest, platform: linux-x86_64, args: "" }
+          - { runner: windows-latest, platform: windows-x86_64, args: "" }
+          # One macOS wheel for both CPUs instead of two jobs. The arm64
+          # (`macos-latest`) runner was never assigned on two consecutive v0.0.2
+          # attempts -- queued 10+ minutes, then cancelled -- which failed the
+          # run and skipped publish. `macos-15-intel` starts immediately, and a
+          # universal2 wheel covers Intel and Apple Silicon from that one host.
+          # `macos-13` is retired and must not be used here.
+          - { runner: macos-15-intel, platform: macos-universal2, args: "--target universal2-apple-darwin" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      # universal2 links both slices, so both Rust targets must be installed.
+      - name: Add macOS targets
+        if: matrix.platform == 'macos-universal2'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       # abi3-py311: one wheel per platform covers every Python >= 3.11, so the
       # interpreter here only needs to be new enough for maturin to inspect.
@@ -38,7 +46,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: build
-          args: --release --out dist --compatibility pypi
+          args: --release --out dist --compatibility pypi ${{ matrix.args }}
           manylinux: auto
 
       - uses: actions/upload-artifact@v4
