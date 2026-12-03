@@ -25,9 +25,9 @@ class Resolver:
    Hit → return the row; miss → continue.
 2. TMDB `search/movie` (title, year) via httpx — `TMDB_API_KEY` from env, ≤ 3 req/s,
    responses cached in `local-state.tmdb_cache` (90-day TTL). Extract director,
-   genres, top-3 cast, decade.
+   genres, decade.
 3. Proxy selection over the sidecar: score = `2·director + genre_overlap +
-   0.75·cast_overlap + 0.5·decade`; take top 3–5. Fewer than 3 → retry relaxed
+   0.5·decade`; take top 3–5. Fewer than 3 → retry relaxed
    (genres + decade only); still none → `MissingAnchor(no_proxy)`.
 4. `engine.impute(proxy_rows)` → synthetic vector. Stored in a **process-lifetime
    session registry** keyed by title — used for query composition this session,

@@ -132,7 +132,6 @@ def test_imputes_from_proxies(eng, art):
         year=1960,
         director="Ridley Scott",
         genres=("sci-fi", "thriller"),
-        cast=(),
     )
     r = Resolver(art, eng, FakeTmdb({"Unknown Cluster Zero Film": meta}))
     hit = r.resolve("Unknown Cluster Zero Film", 1960)
@@ -145,13 +144,13 @@ def test_imputes_from_proxies(eng, art):
 
 
 def test_synthetic_vector_is_unit_length(eng, art):
-    meta = FilmMeta("X", 1960, "Ridley Scott", ("sci-fi",), ())
+    meta = FilmMeta("X", 1960, "Ridley Scott", ("sci-fi",))
     hit = Resolver(art, eng, FakeTmdb({"X": meta})).resolve("X", 1960)
     assert np.isclose(np.linalg.norm(hit.synthetic), 1.0, atol=1e-5)
 
 
 def test_session_cache_avoids_repeat_lookup(eng, art):
-    meta = FilmMeta("Y", 1960, "Ridley Scott", ("sci-fi",), ())
+    meta = FilmMeta("Y", 1960, "Ridley Scott", ("sci-fi",))
     fake = FakeTmdb({"Y": meta})
     r = Resolver(art, eng, fake)
     r.resolve("Y", 1960)
@@ -160,7 +159,7 @@ def test_session_cache_avoids_repeat_lookup(eng, art):
 
 
 def test_synthetic_never_written_to_state(eng, art, state):
-    meta = FilmMeta("Z", 1960, "Ridley Scott", ("sci-fi",), ())
+    meta = FilmMeta("Z", 1960, "Ridley Scott", ("sci-fi",))
     fake = FakeTmdb({"Z": meta}, state=state)
     r = Resolver(art, eng, fake)
     r.resolve("Z", 1960)
@@ -185,7 +184,7 @@ def test_no_tmdb_result_reason(eng, art):
 
 def test_no_proxy_reason(eng, art):
     # Metadata matching nothing in the sidecar.
-    meta = FilmMeta("Q", 1800, "Nobody At All", ("unheard-of-genre",), ())
+    meta = FilmMeta("Q", 1800, "Nobody At All", ("unheard-of-genre",))
     r = Resolver(art, eng, FakeTmdb({"Q": meta}))
     with pytest.raises(MissingAnchorError) as e:
         r.resolve("Q", 1800)
@@ -218,7 +217,7 @@ def test_proxy_score_components():
         (),
         {"director": "Ridley Scott", "genres": ("sci-fi", "thriller"), "themes": (), "year": 1979},
     )()
-    meta = FilmMeta("Alien", 1979, "Ridley Scott", ("sci-fi",), ())
+    meta = FilmMeta("Alien", 1979, "Ridley Scott", ("sci-fi",))
     # 2.0 director + 1 genre overlap + 0.5 same decade
     assert proxy_score(candidate, meta) == pytest.approx(3.5)
 
@@ -227,7 +226,7 @@ def test_proxy_score_director_is_heaviest():
     base = {"genres": ("drama",), "themes": (), "year": 2000}
     same_dir = type("C", (), {**base, "director": "Agnes Varda"})()
     other_dir = type("C", (), {**base, "director": "Someone Else"})()
-    meta = FilmMeta("T", 2000, "Agnes Varda", ("drama",), ())
+    meta = FilmMeta("T", 2000, "Agnes Varda", ("drama",))
     assert proxy_score(same_dir, meta) > proxy_score(other_dir, meta) + 1.0
 
 

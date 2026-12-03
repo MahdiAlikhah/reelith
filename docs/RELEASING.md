@@ -59,7 +59,8 @@ code release. Old installs keep working against `data-v1` until they upgrade.
 # bump the version in pyproject.toml and Cargo.toml (workspace.package.version)
 git commit -am "release v0.1.0"
 git tag v0.1.0
-git push origin main --tags
+# push only the new tag: --tags would re-push old ones and start failing publishes
+git push origin main v0.1.0
 ```
 
 The tag triggers `.github/workflows/release.yml`:

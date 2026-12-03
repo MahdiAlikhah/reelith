@@ -56,7 +56,6 @@ class FilmMeta:
     year: int | None
     director: str | None
     genres: tuple[str, ...]
-    cast: tuple[str, ...]
 
     @property
     def decade(self) -> int | None:
@@ -142,14 +141,12 @@ class TmdbClient:
         movie_id = hit.get("id")
         genres = tuple(g.get("name", "") for g in (hit.get("genres") or []) if g.get("name"))
         director = None
-        cast: tuple[str, ...] = ()
         if movie_id is not None:
             credits = self.credits(movie_id) or {}
             director = next(
                 (c.get("name") for c in credits.get("crew", []) if c.get("job") == "Director"),
                 None,
             )
-            cast = tuple(c.get("name", "") for c in (credits.get("cast") or [])[:3])
         release = hit.get("release_date") or ""
         hit_year = int(release[:4]) if release[:4].isdigit() else year
         return FilmMeta(
@@ -157,12 +154,11 @@ class TmdbClient:
             year=hit_year,
             director=director,
             genres=genres,
-            cast=cast,
         )
 
 
 def proxy_score(candidate, meta: FilmMeta) -> float:
-    """2·director + genre overlap + 0.75·cast overlap + 0.5·decade."""
+    """2·director + genre overlap + 0.5·decade."""
     score = 0.0
     if meta.director and candidate.director:
         if meta.director.casefold() in candidate.director.casefold():
@@ -170,10 +166,6 @@ def proxy_score(candidate, meta: FilmMeta) -> float:
     cand_genres = {g.casefold() for g in candidate.genres}
     if cand_genres and meta.genres:
         score += len(cand_genres & {g.casefold() for g in meta.genres})
-    if meta.cast:
-        joined = " ".join(candidate.themes + candidate.genres).casefold()
-        # The sidecar has no cast column; themes are the only text proxy available.
-        score += 0.75 * sum(1 for actor in meta.cast if actor.casefold() in joined)
     if meta.decade and candidate.year and (candidate.year // 10) * 10 == meta.decade:
         score += 0.5
     return score

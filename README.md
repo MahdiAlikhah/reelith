@@ -313,4 +313,4 @@ rows.
 
 ## License
 
-Not yet chosen.
+MIT. See `LICENSE`.

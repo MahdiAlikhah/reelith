@@ -110,9 +110,8 @@ cache key did not match the one `_get` computed, so it silently hit the network 
 got a 401). `cache_key()` is now a shared static method so reads and writes cannot
 drift.
 
-*Known limitation:* the sidecar has no cast column, so the `0.75·cast` term scores
-against genre/theme text and currently contributes ~0. Implemented as specified,
-ineffective until the sidecar carries cast. Noted in code.
+*Removed in 0.0.4:* a `0.75·cast` term. The sidecar has no cast column, so it
+contributed ~0.
 
 ### 6. A real MCP client session calls all three tools
 

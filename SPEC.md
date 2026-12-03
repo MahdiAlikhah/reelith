@@ -33,7 +33,7 @@ The recommendation logic relies on hard mathematics rather than LLM hallucinatio
 
 To address the "Item Cold-Start" problem when a user requests a movie not present in the pre-computed 140M embedding space:
 
-* **Heuristic Vector Imputation:** The Python server queries a free metadata API (e.g., TMDB) to extract the missing film's director, genre, and cast. The Rust engine averages the embeddings of 3 to 5 known proxy movies sharing identical metadata to inject a temporary synthetic vector into the active session space.
+* **Heuristic Vector Imputation:** The Python server queries a free metadata API (e.g., TMDB) to extract the missing film's director and genre. The Rust engine averages the embeddings of 3 to 5 known proxy movies sharing identical metadata to inject a temporary synthetic vector into the active session space.
 * **Parametric Memory Bypass:** If the item cannot be mathematically imputed, the Rust engine returns a specific missing-anchor error to the LLM. The system prompt instructs the LLM to gracefully fall back on its own pre-trained parametric weights to satisfy the user's immediate query, acknowledging the gap in the vector index.
 
 ## 6. MCP Tool Definitions
