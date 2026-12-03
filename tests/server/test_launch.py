@@ -9,30 +9,47 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def launch(payload: str, env: dict[str, str], exe: Path, timeout: float = 90) -> str:
-    proc = subprocess.run(
-        [str(exe)], input=payload, capture_output=True, text=True, env=env, timeout=timeout
-    )
-    return proc.stdout
+def launch(
+    payload: str, env: dict[str, str], exe: Path, expect: set[int], timeout: float = 90
+) -> dict:
+    """Send `payload` and collect replies by id until every `expect` id has arrived.
 
-
-def messages(stdout: str) -> dict:
+    stdin stays open meanwhile: on EOF the SDK cancels in-flight handlers, so
+    closing it right after writing can drop the last reply.
+    """
     out = {}
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    with subprocess.Popen(
+        [str(exe)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env=env,
+    ) as proc:
+        watchdog = threading.Timer(timeout, proc.kill)  # a silent server must not hang CI
+        watchdog.start()
         try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if "id" in msg:
-            out[msg["id"]] = msg
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+            for line in proc.stdout:
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "id" in msg:
+                    out[msg["id"]] = msg
+                if expect <= out.keys():
+                    break
+            proc.stdin.close()
+            proc.wait()
+        finally:
+            watchdog.cancel()
     return out
 
 
@@ -63,7 +80,7 @@ def test_works_with_scrubbed_env(tmp_dir, reelith_exe):
         + "\n"
     )
 
-    replies = messages(launch(payload, env, reelith_exe))
+    replies = launch(payload, env, reelith_exe, expect={1, 2})
     tools = [t["name"] for t in replies[2]["result"]["tools"]]
     assert sorted(tools) == [
         "get_index_info",
@@ -97,7 +114,7 @@ def test_negotiates_down_when_client_prefers_newer(tmp_dir, reelith_exe):
         + "\n"
     )
 
-    replies = messages(launch(payload, env, reelith_exe))
+    replies = launch(payload, env, reelith_exe, expect={1})
     assert 1 in replies, "server did not answer initialize"
     assert "error" not in replies[1], replies[1].get("error")
     assert replies[1]["result"]["protocolVersion"]
