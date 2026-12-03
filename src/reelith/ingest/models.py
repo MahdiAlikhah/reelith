@@ -7,6 +7,7 @@ conversion logic lives here rather than in either reader.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,6 +30,23 @@ def slug_from_uri(uri: str) -> str | None:
         if i + 1 < len(parts):
             return parts[i + 1]
     return None
+
+
+def slug_from_name(name: str, year: int | None) -> str | None:
+    """Stand-in slug for a row whose URI names no film (e.g. a `boxd.it` short link).
+
+    `name-year` is how Letterboxd tells same-named films apart; when no such
+    slug exists, resolution falls through to matching title and year.
+    """
+    # ponytail: a film matched by title keeps this stand-in in history, so the same
+    # watch ingested again from RSS can appear twice. Rewrite to the film's slug if
+    # users mix the two sources.
+    name = name.strip()
+    if not name:
+        return None
+    folded = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    base = re.sub(r"[^a-z0-9]+", "-", folded.replace("'", "")).strip("-") or name.casefold()
+    return f"{base}-{year}" if year else base
 
 
 def parse_rating(value: str | None) -> float | None:

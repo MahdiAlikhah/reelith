@@ -16,6 +16,7 @@ from reelith.ingest.models import (
     parse_rating,
     parse_year,
     resolve_slugs,
+    slug_from_name,
     slug_from_uri,
     to_watch_events,
 )
@@ -57,9 +58,11 @@ def _entries_from(rows: list[dict[str, str]], source: str, with_date: bool) -> l
     out: list[RawEntry] = []
     for i, row in enumerate(rows, start=2):  # row 1 is the header
         uri = row.get("Letterboxd URI", "")
-        slug = slug_from_uri(uri)
+        name = (row.get("Name") or "").strip()
+        year = parse_year(row.get("Year"))
+        slug = slug_from_uri(uri) or slug_from_name(name, year)
         if not slug:
-            raise IngestError(f"{source} row {i}: cannot read a film slug from {uri!r}")
+            raise IngestError(f"{source} row {i}: no film in URI {uri!r} and no Name")
         if "Rating" in row and parse_rating(row.get("Rating")) is not None:
             rating = parse_rating(row.get("Rating"))
         elif "Rating10" in row and parse_rating(row.get("Rating10")):
@@ -71,8 +74,8 @@ def _entries_from(rows: list[dict[str, str]], source: str, with_date: bool) -> l
         out.append(
             RawEntry(
                 slug=slug,
-                title=(row.get("Name") or "").strip(),
-                year=parse_year(row.get("Year")),
+                title=name,
+                year=year,
                 rating=rating,
                 watched_date=(row.get("Date") or "").strip() or None if with_date else None,
             )

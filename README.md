@@ -313,4 +313,16 @@ rows.
 
 ## License
 
-MIT. See `LICENSE`.
+The code is MIT. See `LICENSE`.
+
+**The index is not.** The three files in the `data-v1` release, and the index
+built on your machine when that download is unavailable, are derived from the
+[Letterboxd 10M ratings dataset](https://huggingface.co/datasets/titouann/letterboxd-10m-movies-ratings-2025)
+by Titouan Mokrani, licensed
+[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). They are
+for non-commercial use, and anything derived from them carries the same license.
+Changes made: the ratings were factorized into one 64-number vector per film, and
+titles were taken from film slugs. The dataset's card states that the original
+data belongs to Letterboxd and its community.
+
+reelith is not affiliated with or endorsed by Letterboxd.

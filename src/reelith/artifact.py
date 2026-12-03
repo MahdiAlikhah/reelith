@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import struct
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +19,9 @@ import pyarrow.parquet as pq
 MAGIC = b"LREC"
 VERSION = 1
 HEADER = struct.Struct("<4sIII")  # magic, version, n_rows, dim
+# ponytail: a slug suffix past this is part of the title ("Blade Runner 2049"), not a
+# release year. Goes away once the index carries real years.
+LAST_RELEASE_YEAR = 2030
 
 
 class ArtifactError(RuntimeError):
@@ -26,7 +30,8 @@ class ArtifactError(RuntimeError):
 
 def normalize_title(title: str) -> str:
     """Case/punctuation-insensitive key for title matching (years are separate)."""
-    return re.sub(r"[^a-z0-9]+", "", title.lower())
+    folded = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "", folded.lower())
 
 
 @dataclass(frozen=True)
@@ -118,26 +123,37 @@ class Artifact:
         return self._id_index().get(int(film_id))
 
     def by_title(self, title: str, year: int | None = None) -> Film | None:
+        """The film a person means by `title`.
+
+        Without a year, the most-watched film of that name wins. The shipped
+        index is ordered by rating count, so that is the lowest row.
+        """
         key = normalize_title(title)
-        candidates = self._title_index().get(key, [])
-        if not candidates:
-            # Fall back to a prefix match so "Alien" finds "Alien (1979)".
-            candidates = self._prefix_candidates(key)
-        if not candidates:
+        if not key:
+            # A non-Latin title normalizes to "", which prefixes every film.
             return None
-        if year is not None:
-            # A known year must not silently bind to a different film: the 2026
-            # "Sense and Sensibility" is not the 1995 one, and treating it as
-            # such would mask the wrong film and poison the centroid.
-            same_year = [f for f in candidates if f.year == year]
-            if same_year:
-                return same_year[0]
-            # Undated data is only usable when nothing contradicts it. If dated
-            # rivals exist and none matches, the title is ambiguous -> miss.
-            if any(f.year is not None for f in candidates):
-                return None
-            return candidates[0]
-        return candidates[0]
+        exact = self._title_index().get(key, [])
+        # "Parasite 2019" is also "Parasite".
+        aliases = self._year_alias_index().get(key, [])
+        if year is None:
+            heads = [*exact[:1], *aliases[:1]]
+            if heads:
+                return min(heads, key=lambda f: f.row)
+        # Fall back to a prefix match for a partial title.
+        candidates = exact or ([] if aliases else self._prefix_candidates(key))
+        if year is None:
+            return candidates[0] if candidates else None
+        # A known year must not silently bind to a different film: the 2026
+        # "Sense and Sensibility" is not the 1995 one, and treating it as
+        # such would mask the wrong film and poison the centroid.
+        same_year = [f for f in (*candidates, *aliases) if f.year == year]
+        if same_year:
+            return same_year[0]
+        # Undated data is only usable when nothing contradicts it. A number the
+        # caller typed as part of the title ("Blade Runner 2049") is no year.
+        if any(f.year is not None and not key.endswith(str(f.year)) for f in candidates):
+            return None
+        return candidates[0] if candidates else None
 
     def fuzzy_title(self, title: str, cutoff: float = 0.9) -> Film | None:
         """Closest title by normalized similarity, or None.
@@ -187,6 +203,20 @@ class Artifact:
                 idx.setdefault(normalize_title(f.title), []).append(f)
             self._titles = idx
         return self._titles
+
+    def _year_alias_index(self) -> dict[str, list[Film]]:
+        """Films whose title ends in their own year, filed without it, in row order."""
+        if not hasattr(self, "_aliases"):
+            idx: dict[str, list[Film]] = {}
+            for f in self.films:
+                if f.year is None or f.year > LAST_RELEASE_YEAR:
+                    continue
+                key = normalize_title(f.title)
+                base = key.removesuffix(str(f.year))
+                if base and base != key:
+                    idx.setdefault(base, []).append(f)
+            self._aliases = idx
+        return self._aliases
 
     def _sorted_title_keys(self) -> list[str]:
         if not hasattr(self, "_sorted_keys"):

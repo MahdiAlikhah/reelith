@@ -468,3 +468,21 @@ def test_query_filter_note_is_empty_without_filters(client):
             )
 
     assert run(go())["filter_note"] == ""
+
+
+def test_query_never_returns_its_own_anchors(client):
+    async def go():
+        async with client as c:
+            return await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Toy Film 000"],
+                negative_anchor_movies=["Toy Film 001"],
+                k=200,
+                include_watched=True,
+            )
+
+    out = run(go())
+    slugs = {r["slug"] for r in out["results"]}
+    assert not slugs & {"toy-film-000", "toy-film-001"}
+    assert out["region_size"] == len(slugs) == 198

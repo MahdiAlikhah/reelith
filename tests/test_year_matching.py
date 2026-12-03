@@ -71,3 +71,43 @@ def test_film_is_hashable_and_ordered_by_row():
     b = Film(2, 1, "b", "B", None, None, None, (), (), 0)
     assert a != b
     assert {a, b} == {a, b}
+
+
+@pytest.fixture
+def slugged(tmp_dir):
+    """Shaped like the shipped index: titles come from slugs, rows by popularity."""
+    import numpy as np
+
+    from reelith.prep.export import write_artifact
+
+    rows = [
+        ("parasite-2019", "Parasite 2019", 2019),
+        ("dune-2021", "Dune 2021", 2021),
+        ("blade-runner-2049", "Blade Runner 2049", 2049),
+        ("blade-runner", "Blade Runner", None),
+        ("dune", "Dune", None),
+        ("parasite", "Parasite", None),
+    ]
+    films = [{"film_id": i, "slug": s, "title": t, "year": y} for i, (s, t, y) in enumerate(rows)]
+    write_artifact(tmp_dir / "slugged", np.eye(len(films), dtype=np.float32), films)
+    return Artifact(tmp_dir / "slugged")
+
+
+@pytest.mark.parametrize(
+    ("title", "year", "slug"),
+    [
+        ("Parasite", None, "parasite-2019"),  # most watched, not the 1982 film
+        ("Parasite", 2019, "parasite-2019"),
+        ("Parasite", 1982, "parasite"),
+        ("Dune", 2021, "dune-2021"),
+        ("Dune", 1984, "dune"),
+        ("Blade Runner", None, "blade-runner"),  # 2049 is a title, not a year
+        ("Blade Runner 2049", 2017, "blade-runner-2049"),
+    ],
+)
+def test_year_suffixed_slugs_share_the_plain_title(slugged, title, year, slug):
+    assert slugged.by_title(title, year).slug == slug
+
+
+def test_title_with_no_latin_letters_matches_nothing(slugged):
+    assert slugged.by_title("\uae30\uc0dd\ucda9") is None

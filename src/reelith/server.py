@@ -27,6 +27,7 @@ from reelith.rl import FeedbackType, history_weights
 from reelith.state import FeedbackEvent
 
 DEFAULT_K = 10
+REGION_SIZE = 50  # the sampler draws from the top-N by score
 MAX_MISSING_REPORTED = 10
 HEART = "\u2665"
 
@@ -370,19 +371,33 @@ def _register(server: MCPServer) -> None:
                     "filter_note": "no film in the index matches those filters",
                 }
 
-        exclude = []
+        # Never recommend back the films the user just named.
+        exclude = {*pos_rows, *neg_rows}
         if not include_watched:
             # State stores film ids; the engine works in row indices.
             watched = ctx.state.watched_film_ids()
-            exclude = [f.row for f in ctx.artifact.films if f.film_id in watched]
+            exclude.update(f.row for f in ctx.artifact.films if f.film_id in watched)
+
+        pool = set(restrict) if restrict is not None else None
+        available = (
+            len(pool - exclude) if pool is not None else len(ctx.artifact.films) - len(exclude)
+        )
+        if not available:
+            return {
+                "results": [],
+                "missing_anchors": missing[:MAX_MISSING_REPORTED],
+                "region_size": 0,
+                "mode": "filtered",
+                "filter_note": "every matching film is an anchor or already watched",
+            }
 
         result = await asyncio.to_thread(
             ctx.engine.query,
             list(query),
             k,
-            exclude,
+            sorted(exclude),
             restrict,
-            50,
+            REGION_SIZE,
             ctx.policy.temperature(),
             "score",
             "sample",
@@ -406,7 +421,7 @@ def _register(server: MCPServer) -> None:
                 )
             ],
             "missing_anchors": missing[:MAX_MISSING_REPORTED],
-            "region_size": min(k, len(pos_rows) + len(neg_rows)) or 0,
+            "region_size": min(max(REGION_SIZE, k), available),
             "mode": "sample",
             "filter_note": filter_note,
         }

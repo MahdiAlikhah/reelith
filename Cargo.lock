@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "reelith-engine"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "memmap2",
  "pyo3",

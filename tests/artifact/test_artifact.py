@@ -84,6 +84,7 @@ def test_fuzzy_title_rejects_a_distant_miss(toy):
 
 def test_normalize_title_ignores_case_and_punctuation():
     assert normalize_title("Amelie!") == normalize_title("amelie")
+    assert normalize_title("Am\u00e9lie") == normalize_title("amelie")
     assert normalize_title("Spider-Man: No Way Home") == normalize_title("spider man no way home")
 
 

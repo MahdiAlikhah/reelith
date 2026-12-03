@@ -379,3 +379,18 @@ def test_shared_limiter_serializes_concurrent_tasks():
     asyncio.run(run())
     assert limiter.calls == 4
     assert len(sleeps) == 3
+
+
+def test_zip_with_short_link_uris_matches_by_name_and_year(tmp_dir, state):
+    header = "Date,Name,Year,Letterboxd URI,Rating\n"
+    z = build_zip(
+        tmp_dir / "short.zip",
+        diary=header + "2024-01-02,Parasite,2019,https://boxd.it/aaaa,5.0\n",
+        ratings=header + "2024-01-02,Parasite,2019,https://boxd.it/bbbb,5.0\n",
+    )
+    result = archive.ingest_from_zip(
+        z, state=state, artifact=StubArtifact({"p": (1, "Parasite", 2019)})
+    )
+    assert result.counts.total == 1  # different short links, one film
+    assert result.unresolved == []
+    assert state.watched_film_ids() == {1}
