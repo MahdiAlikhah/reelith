@@ -1,0 +1,71 @@
+reelith — licensing notice
+==========================
+
+Copyright 2026 Mahdi Alikhah.
+
+reelith ships two different things under two different licenses. They are
+deliberately separate: the software is licensed for noncommercial use, and the
+recommendation index inside it is not owned by this project at all.
+
+
+1. The software (this repository, the wizard, the MCP server, the Rust engine)
+------------------------------------------------------------------------------
+
+License: PolyForm Noncommercial License 1.0.0
+Text:    LICENSE, or https://polyformproject.org/licenses/noncommercial/1.0.0
+SPDX:    PolyForm-Noncommercial-1.0.0
+
+Free for personal use: study, research, experimentation, hobby projects,
+private entertainment, and use by charitable, educational, public-research,
+public-safety, environmental and government organizations.
+
+Commercial use is not granted. If you want to use reelith in a commercial
+product or paid service, you need a separate commercial license from the
+copyright holder. That commercial license covers this software only. It cannot
+and does not grant any rights to the index described in section 2.
+
+Releases up to and including v0.0.5 were published under the MIT license. Those
+copies remain MIT; this notice applies to v0.0.6 and later.
+
+
+2. The recommendation index (data-v1, data-v2, and indexes built locally)
+------------------------------------------------------------------------
+
+Not covered by the software license, and not owned by this project.
+
+data-v1 (138,016 films, 64 dimensions) is derived from:
+
+  titouann/letterboxd-10m-movies-ratings-2025
+  by Titouan Mokrani
+  https://huggingface.co/datasets/titouann/letterboxd-10m-movies-ratings-2025
+  Licensed CC BY-NC-SA 4.0
+  https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+data-v2 is derived from:
+
+  titouann/letterboxd-140M-movies-ratings-2026
+  by Titouan Mokrani
+  https://huggingface.co/datasets/titouann/letterboxd-140M-movies-ratings-2026
+  Licensed CC BY-NC 4.0
+  https://creativecommons.org/licenses/by-nc/4.0/
+
+Both are noncommercial licenses: attribution is required, and commercial use of
+the index — including an index you build yourself from these datasets — is not
+permitted. data-v1 additionally carries ShareAlike, so derived indexes stay
+under CC BY-NC-SA 4.0.
+
+Changes made to produce the index: individual star ratings were factorized into
+one 64-number vector per film; titles were taken from Letterboxd film slugs. A
+per-film metadata table (year, runtime, directors, cast, genres, IMDb id,
+rating count) is carried alongside the vectors for data-v2.
+
+The raw datasets are not redistributed by this project. Only the derived index
+is published, and both remain subject to the licenses above.
+
+The dataset cards state that the original data belongs to Letterboxd and its
+community. Nothing here grants rights the dataset authors do not hold
+themselves.
+
+reelith is not affiliated with, endorsed by, or sponsored by Letterboxd, TMDB,
+IMDb, or the dataset authors. Letterboxd, TMDB and IMDb names and identifiers
+belong to their respective owners.

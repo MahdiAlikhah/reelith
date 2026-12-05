@@ -11,6 +11,7 @@ __pycache__/
 .coverage
 # Compiled extension
 *.pyd
+*.pdb
 *.so
 # Tool caches kept in-workspace (sandbox cannot write %LOCALAPPDATA%/%TEMP%).
 .uv-cache/

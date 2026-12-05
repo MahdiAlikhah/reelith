@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/MahdiAlikhah/reelith/actions/workflows/ci.yml/badge.svg)](https://github.com/MahdiAlikhah/reelith/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/reelith)](https://pypi.org/project/reelith/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
 A local, offline-capable film recommender for your Letterboxd history.
@@ -175,7 +175,7 @@ and no venv.
 
 ```bash
 uv sync                       # builds the Rust extension from source
-uv run pytest                 # 238 tests, no network needed
+uv run pytest                 # 274 tests, no network needed
 ```
 
 The `prep` dependency group (dataset build only) is not installed by default: it is
@@ -282,8 +282,7 @@ src/reelith/
   ingest/        zip parsing, scraping, pagination
   prep/          artifact build: ALS, dimensionality reduction, Hilbert keys
 crates/reelith-engine/   Rust: mmap vectors, Fenwick sampling, Hilbert ordering
-spec/                   per-module specs
-tasks/                  plan, task list, checkpoints
+docs/                    client setup, full/offline build guides, system prompt
 ```
 
 ## Testing
@@ -313,16 +312,29 @@ rows.
 
 ## License
 
-The code is MIT. See `LICENSE`.
+The code is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE):
+free for personal, hobby, research, educational and other noncommercial use.
 
-**The index is not.** The three files in the `data-v1` release, and the index
-built on your machine when that download is unavailable, are derived from the
+**Commercial use requires a paid license.** If you want to use reelith in a
+commercial product or a paid service, contact the maintainer for a commercial
+license. It covers this software only — see the next paragraph. See
+[`NOTICE`](NOTICE) for the full split.
+
+**The index is separate, and is not ours to license.** The three files in the
+`data-v1` release, and the index built on your machine when that download is
+unavailable, are derived from the
 [Letterboxd 10M ratings dataset](https://huggingface.co/datasets/titouann/letterboxd-10m-movies-ratings-2025)
 by Titouan Mokrani, licensed
 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). They are
 for non-commercial use, and anything derived from them carries the same license.
 Changes made: the ratings were factorized into one 64-number vector per film, and
 titles were taken from film slugs. The dataset's card states that the original
-data belongs to Letterboxd and its community.
+data belongs to Letterboxd and its community. The upcoming `data-v2` index uses
+the [145M dataset](https://huggingface.co/datasets/titouann/letterboxd-140M-movies-ratings-2026),
+also by Titouan Mokrani, licensed
+[CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).
+
+A commercial license for the code does not grant any rights to these indexes.
+There is no commercially licensed index to offer.
 
 reelith is not affiliated with or endorsed by Letterboxd.

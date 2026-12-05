@@ -4,11 +4,12 @@ build-backend = "maturin"
 
 [project]
 name = "reelith"
-version = "0.0.5"
+version = "0.0.6"
 description = "Local MCP film recommender for your Letterboxd history"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = { text = "PolyForm-Noncommercial-1.0.0" }
+license-files = ["LICENSE", "NOTICE"]
 keywords = ["mcp", "letterboxd", "recommendations", "model-context-protocol"]
 authors = [{ name = "Mahdi Alikhah" }]
 classifiers = [
