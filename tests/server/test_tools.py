@@ -90,7 +90,33 @@ def test_ingest_zip(client):
     out = run(go())
     assert out["source"] == "zip"
     assert out["new_events"] == 2
+    assert out["truncated"] is False
     assert out["policy_initialized"] is True
+
+
+def test_ingest_reports_truncation_when_only_rss_answers(client, monkeypatch):
+    """A blocked profile page degrades to the 100-entry feed; say so."""
+    from reelith.ingest import rss as rss_mod
+    from reelith.ingest import scraper as scraper_mod
+    from reelith.ingest.models import IngestResult
+    from reelith.state import IngestCounts
+
+    async def blocked(*a, **k):
+        raise scraper_mod.ScrapeError("403")
+
+    async def feed(username, *, state, artifact, **k):
+        return IngestResult(source="rss", counts=IngestCounts(total=3, new=3, updated=0))
+
+    monkeypatch.setattr(scraper_mod, "ingest_from_username", blocked)
+    monkeypatch.setattr(rss_mod, "ingest_from_rss", feed)
+
+    async def go():
+        async with client as c:
+            return await call(c, "ingest_letterboxd_data", username="someone")
+
+    out = run(go())
+    assert out["source"] == "rss"
+    assert out["truncated"] is True
 
 
 def test_ingest_rejects_both_args(client):

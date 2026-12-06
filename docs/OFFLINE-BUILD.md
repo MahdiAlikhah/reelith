@@ -31,3 +31,14 @@ uv sync --offline --reinstall-package reelith
 `pyo3` is pinned to `0.22` because that is the version present in the local
 cargo cache. With working network, upgrade to `0.30` (`Cargo.toml`
 `[workspace.dependencies]`) and re-run the suite.
+
+## Build dependencies
+
+Building an artifact needs **scipy** (sparse matrix and truncated SVD). It is a
+binary wheel, so it installs offline from the uv cache once fetched, but it must
+be present: the old "numpy only" build path is gone.
+
+`umap-learn`, `implicit` and `pandas` are still optional. UMAP is used when
+available; otherwise the reduction falls back to a seeded random projection, and
+the sparse SVD path does not need them at all.
+

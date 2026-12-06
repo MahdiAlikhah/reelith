@@ -15,8 +15,13 @@ The server reads two environment variables:
 | Variable | Default | Meaning |
 |---|---|---|
 | `REELITH_ARTIFACT_DIR` | `data/artifacts/dev` | directory holding `embeddings.bin`, `films.sidecar.parquet`, `meta.json` |
-| `REELITH_STATE_DB` | `data/user_state.db` | SQLite file for your history, policy vector and TMDB cache |
-| `TMDB_API_KEY` | unset | optional; enables imputation for titles outside the local index |
+| `REELITH_STATE_DB` | `data/user_state.db` | SQLite file for your history, policy vector and metadata cache |
+| `TMDB_API_KEY` | unset | optional; without it no TMDB client is built and `api.themoviedb.org` is never contacted |
+| `REELITH_ENABLE_LIVE_FILM_PAGES` | `1` | optional; set `0` to stop reading public Letterboxd film pages for titles outside the index |
+
+Without `TMDB_API_KEY`, a title outside the local index still gets the free
+live-film-page bridge; if that finds nothing either, the result says which
+providers were unavailable instead of guessing.
 
 Use absolute paths in client configs. If no artifact is found the server exits with
 a message naming the path it tried and the command that builds one. To try the

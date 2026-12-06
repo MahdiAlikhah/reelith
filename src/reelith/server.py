@@ -43,6 +43,7 @@ class IngestResult(TypedDict):
     source: str
     total_events: int
     new_events: int
+    truncated: bool
     unresolved: list[UnresolvedFilm]
     policy_initialized: bool
 
@@ -258,6 +259,10 @@ def _register(server: MCPServer) -> None:
 
         Pass exactly one of `username` (public profile) or `local_zip_path`
         (a `.zip` export). The zip is the fallback for private profiles.
+
+        `truncated` is true when the profile pages could not be read and only the
+        public RSS feed answered. That feed holds at most 100 entries, so the
+        history is recent watches only — say so instead of implying it is complete.
         """
         if bool(username) == bool(local_zip_path):
             raise ToolError(
@@ -273,6 +278,7 @@ def _register(server: MCPServer) -> None:
                 state=ctx.state,
                 artifact=ctx.artifact,
             )
+            truncated = False
         else:
             # Diary/ratings pages answer 403 to non-browser clients; RSS still
             # serves recent watches, so fall back to it instead of failing.
@@ -283,16 +289,19 @@ def _register(server: MCPServer) -> None:
                     artifact=ctx.artifact,
                     max_pages=max_pages,
                 )
+                truncated = False
             except Exception:
                 result = await rss_mod.ingest_from_rss(
                     username, state=ctx.state, artifact=ctx.artifact
                 )
+                truncated = True
 
         initialized = _initialize_policy(ctx, result)
         return {
             "source": result.source,
             "total_events": result.counts.total,
             "new_events": result.counts.new,
+            "truncated": truncated,
             "unresolved": _unresolved_payload(ctx, result.unresolved),
             "policy_initialized": initialized,
         }

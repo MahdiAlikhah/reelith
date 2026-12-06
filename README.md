@@ -94,7 +94,8 @@ that uses reelith.
 
 **Why not fetch live from Letterboxd?** Rediscovering 138k films on every query
 would be slow, rate-limited, and `robots.txt` forbids the browse pages. Live
-Letterboxd is used only to bridge a film the index has never seen.
+Letterboxd is used only for your own history and to bridge a film the index has
+never seen — see the first item under **Known limits**.
 
 **After the first run there is no network requirement.** Queries are answered
 from the mmap'd vectors on disk.
@@ -301,10 +302,22 @@ rows.
 
 ## Known limits
 
+- **Full history comes from reading public profile pages.** Given a username,
+  reelith reads `/films/diary/` and `/films/ratings/` to build your history. That
+  is automated collection of pages Letterboxd's terms restrict; there is no public
+  API, and the export zip is the sanctioned path. It is kept because a username
+  that returns your full diary is the point of the tool, not because it is
+  permitted. If you need to stay strictly within the terms, use the zip import and
+  do not use the username path.
+- **RSS is the fallback, and it caps at 100 entries.** `/username/rss/` is a
+  public feed; when the profile pages fail, reelith still ingests the most recent
+  watches from it rather than failing. Older history then requires the zip.
 - **Coverage is the artifact's vocabulary.** Films outside it are resolved through
-  TMDB proxies or reported missing; they are never invented.
-- **Scraping is best-effort.** Letterboxd has no public API and may change its
-  markup. The zip export path is the stable fallback.
+  live film pages and TMDB proxies (if you set `TMDB_API_KEY`) or reported
+  missing; they are never invented.
+- **Markup changes break ingestion.** The parsers target Letterboxd's current
+  markup and fail loudly rather than silently dropping rows. The zip export path
+  does not depend on markup.
 - **Embeddings are trained geometry, not semantics.** A random-projection fallback
   replaces UMAP when `umap-learn` is unavailable; recommendations remain coherent
   but less sharp.

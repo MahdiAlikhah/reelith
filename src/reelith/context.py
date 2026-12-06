@@ -76,6 +76,15 @@ def build_context(
         raise StartupError(f"cannot open the state database at {state_db}: {e}") from e
 
     policy = Policy(artifact.dim, state)
-    tmdb = TmdbClient(state=state)
-    resolver = Resolver(artifact, engine, tmdb, letterboxd=LetterboxdClient())
+    # TMDB is optional: only build a client when the user supplied a key, so a
+    # run without one cannot reach api.themoviedb.org at all. The live film-page
+    # bridge needs no key and stays on by default.
+    tmdb = TmdbClient(state=state) if os.environ.get("TMDB_API_KEY") else None
+    letterboxd = (
+        LetterboxdClient()
+        if os.environ.get("REELITH_ENABLE_LIVE_FILM_PAGES", "1").strip().lower()
+        not in {"0", "false", "no"}
+        else None
+    )
+    resolver = Resolver(artifact, engine, tmdb, letterboxd=letterboxd)
     return Context(artifact=artifact, engine=engine, state=state, policy=policy, resolver=resolver)

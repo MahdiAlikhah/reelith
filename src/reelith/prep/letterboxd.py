@@ -11,6 +11,9 @@ The dataset ships no year/director/genre metadata, so the sidecar carries the
 slug as title and leaves those columns null. That is enough for the vector
 query, the watched mask, and slug resolution; filters that need `year` return
 no rows until a metadata join is added.
+
+The ratings matrix is 0.57% dense (10.4M ratings over 6,519 users and 281k films),
+so it is built sparse and centered per user over observed ratings only.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 
-from reelith.prep import svd
+from reelith.prep import sparse_svd
 from reelith.prep.export import write_artifact
 
 DIM = 64
@@ -108,14 +111,20 @@ def build_letterboxd(
     if verbose:
         print(f"frame {n_films:,} films x {n_users:,} users, {len(vals):,} entries")
 
-    mat = np.zeros((n_films, n_users), dtype=np.float32)
-    mat[np.asarray(rows, dtype=np.int64), np.asarray(cols, dtype=np.int64)] = np.asarray(
-        vals, dtype=np.float32
+    # Sparse, centered per user over observed ratings only. The dense frame that
+    # used to live here was 0.57%-dense, so subtracting its row mean turned every
+    # unrated cell into a large negative constant and the SVD learned "who rated
+    # this" instead of "what they thought".
+    mat = sparse_svd.sparse_films_by_users(
+        np.asarray(rows, dtype=np.int64),
+        np.asarray(cols, dtype=np.int64),
+        np.asarray(vals, dtype=np.float32),
+        (n_films, n_users),
     )
 
     if verbose:
         print("factorizing ...")
-    embedding = svd.embed_films(mat, dim, seed=seed)
+    embedding = sparse_svd.embed_films_sparse(mat, dim, seed=seed)
     if verbose:
         print(f"embedding {embedding.shape} in {time.time() - t0:.1f}s")
 
