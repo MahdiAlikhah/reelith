@@ -305,6 +305,24 @@ class StateStore:
             return None
         return np.frombuffer(row["vector"], dtype=np.float64)
 
+    def policy_snapshot(self) -> tuple[np.ndarray, float, int, int] | None:
+        """`(vector, exploration_temp, update_count, accept_count)` or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT vector, exploration_temp, update_count FROM policy_state WHERE id=1"
+            ).fetchone()
+            if row is None:
+                return None
+            accepts = self._conn.execute(
+                "SELECT COUNT(*) FROM rl_trajectory WHERE feedback_type = 'accept'"
+            ).fetchone()[0]
+        return (
+            np.frombuffer(row["vector"], dtype=np.float64),
+            float(row["exploration_temp"]),
+            int(row["update_count"]),
+            int(accepts),
+        )
+
     def set_policy_vector(self, vec: np.ndarray, temp: float, updates: int) -> None:
         with self._lock:
             self._conn.execute(

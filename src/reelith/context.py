@@ -6,14 +6,14 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from reelith import _engine
+from reelith import _engine, bootstrap
 from reelith.artifact import Artifact, ArtifactError
 from reelith.ingest.letterboxd_live import LetterboxdClient
 from reelith.oov import Resolver, TmdbClient
 from reelith.rl import Policy
 from reelith.state import StateStore
 
-DEFAULT_STATE_DB = "data/user_state.db"
+DEFAULT_STATE_DB = "user_state.db"
 
 
 class StartupError(RuntimeError):
@@ -42,14 +42,12 @@ def build_context(
     if explicit:
         artifact_dir = Path(explicit)
     else:
-        # A bare install has no index; build one rather than dying on startup.
-        from reelith.bootstrap import build_if_missing
-
         try:
-            artifact_dir = build_if_missing()
+            artifact_dir = bootstrap.build_if_missing()
         except RuntimeError as e:
             raise StartupError(str(e)) from e
-    state_db = Path(state_db or os.environ.get("REELITH_STATE_DB", DEFAULT_STATE_DB))
+    explicit_db = state_db or os.environ.get("REELITH_STATE_DB")
+    state_db = Path(explicit_db) if explicit_db else bootstrap.home() / DEFAULT_STATE_DB
 
     try:
         artifact = Artifact(artifact_dir)

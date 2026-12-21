@@ -84,6 +84,7 @@ def test_similar_for_title_of_missing_film():
 
     client = _client(handler)
     assert client.similar_for_title("Union County", 2026) == ["cold-fish", "the-outrun"]
+    assert client.http_calls == 1
 
 
 def test_resolver_prefers_letterboxd_over_tmdb():

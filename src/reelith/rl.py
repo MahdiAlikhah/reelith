@@ -55,20 +55,39 @@ class Policy:
             raise ValueError(f"dim must be positive, got {dim}")
         self.dim = dim
         self._state = state
-        stored = state.policy_vector()
-        if stored is not None:
+        snap = state.policy_snapshot() if hasattr(state, "policy_snapshot") else None
+        if snap is not None:
+            stored, temp, updates, accepts = snap
             if stored.shape[0] != dim:
                 raise ValueError(f"stored policy has dim {stored.shape[0]}, expected {dim}")
             self._s = _unit(np.asarray(stored, dtype=np.float64))
+            self._updates = updates
+            # Trajectory counts accepts in server runs; invert temp when updated directly.
+            inferred = (
+                int(np.ceil(-TAU_DECAY_PER_ACCEPT * np.log(TAU_FLOOR / TAU_BASE)))
+                if temp <= TAU_FLOOR
+                else max(0, round(-TAU_DECAY_PER_ACCEPT * np.log(min(temp, TAU_BASE) / TAU_BASE)))
+            )
+            self._accepts = max(accepts, inferred)
         else:
-            self._s = _unit(np.ones(dim, dtype=np.float64))
-        self._accepts = 0
-        self._updates = 0
+            stored = state.policy_vector()
+            if stored is not None:
+                if stored.shape[0] != dim:
+                    raise ValueError(f"stored policy has dim {stored.shape[0]}, expected {dim}")
+                self._s = _unit(np.asarray(stored, dtype=np.float64))
+            else:
+                self._s = _unit(np.ones(dim, dtype=np.float64))
+            self._accepts = 0
+            self._updates = 0
 
     # -- state -----------------------------------------------------------
     @property
     def vector(self) -> np.ndarray:
         return self._s.copy()
+
+    @property
+    def update_count(self) -> int:
+        return self._updates
 
     def initialize_from_history(self, rows, engine, weights=None) -> None:
         """S₀ from the watch history; flat centroid when nothing is rated.

@@ -76,19 +76,28 @@ class LetterboxdClient:
             raise LetterboxdError(f"no such film page: {slug}")
         if resp.status_code != 200:
             raise LetterboxdError(f"{resp.status_code} for {slug}")
-        soup = BeautifulSoup(resp.text, "lxml")
-        section = soup.select_one("section.related-films")
-        if section is None:
-            return []
-        out: list[str] = []
-        for div in section.select("div[data-item-slug]"):
-            s = div.get("data-item-slug")
-            if s and s not in out:
-                out.append(s)
-            if len(out) >= MAX_SIMILAR:
-                break
-        return out
+        return _parse_similar(resp.text)
 
     def similar_for_title(self, title: str, year: int | None = None) -> list[str]:
-        slug = self.find_slug(title, year)
-        return [] if slug is None else self.similar_slugs(slug)
+        for candidate in [slugify(title, year), slugify(title)] if year else [slugify(title)]:
+            resp = self._get(page_url(candidate))
+            if resp.status_code == 200:
+                return _parse_similar(resp.text)
+            if resp.status_code not in (404, 403):
+                raise LetterboxdError(f"{resp.status_code} for {candidate}")
+        return []
+
+
+def _parse_similar(html: str) -> list[str]:
+    soup = BeautifulSoup(html, "lxml")
+    section = soup.select_one("section.related-films")
+    if section is None:
+        return []
+    out: list[str] = []
+    for div in section.select("div[data-item-slug]"):
+        s = div.get("data-item-slug")
+        if s and s not in out:
+            out.append(s)
+        if len(out) >= MAX_SIMILAR:
+            break
+    return out

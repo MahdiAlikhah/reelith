@@ -92,6 +92,20 @@ def test_policy_persists_across_instances(state, art, eng):
     assert np.allclose(p1.vector, p2.vector, atol=1e-9)
 
 
+def test_policy_counters_and_temperature_survive_restart(state, art):
+    p1 = Policy(art.dim, state)
+    for row in (0, 1, 2):
+        p1.update(row, art.matrix[row], FeedbackType.ACCEPT)
+    p1.update(3, art.matrix[3], FeedbackType.REJECT_DISLIKE)
+
+    p2 = Policy(art.dim, state)
+    assert p2.update_count == 4
+    assert p2.temperature() == pytest.approx(p1.temperature())
+    info = p2.update(4, art.matrix[4], FeedbackType.ACCEPT)
+    assert info.update_count == 5
+    assert info.temperature < p1.temperature()
+
+
 def test_dim_mismatch_on_load(state, art):
     Policy(art.dim, state).initialize_from_history([0], eng=None) if False else None
     p = Policy(art.dim, state)

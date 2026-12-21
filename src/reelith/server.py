@@ -1,4 +1,4 @@
-"""The only LLM-facing surface: three MCP tools over stdio.
+"""The only LLM-facing surface: five MCP tools over stdio.
 
 The server never calls an LLM. The client (Claude Desktop et al.) routes language
 to these tools and renders what comes back.
@@ -9,12 +9,14 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import secrets
 import sys
 from pathlib import Path
 from typing import TypedDict
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
+from mcp.types import ToolAnnotations
 
 from reelith import __version__
 from reelith.context import Context, StartupError, build_context
@@ -249,7 +251,12 @@ def _register_prompts(server: MCPServer) -> None:
 
 
 def _register(server: MCPServer) -> None:
-    @server.tool(structured_output=True)
+    @server.tool(
+        structured_output=True,
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
+        ),
+    )
     async def ingest_letterboxd_data(
         username: str | None = None,
         local_zip_path: str | None = None,
@@ -306,7 +313,12 @@ def _register(server: MCPServer) -> None:
             "policy_initialized": initialized,
         }
 
-    @server.tool(structured_output=True)
+    @server.tool(
+        structured_output=True,
+        annotations=ToolAnnotations(
+            readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=True
+        ),
+    )
     async def query_embedding_space(
         positive_anchor_movies: list[str],
         negative_anchor_movies: list[str] | None = None,
@@ -334,8 +346,12 @@ def _register(server: MCPServer) -> None:
         if year_min is not None and year_max is not None and year_min > year_max:
             raise ToolError(f"year_min {year_min} is after year_max {year_max}")
 
-        pos_rows, pos_vecs, missing = _resolve_titles(ctx, positive_anchor_movies)
-        neg_rows, neg_vecs, missing_neg = _resolve_titles(ctx, negative_anchor_movies or [])
+        pos_rows, pos_vecs, missing = await asyncio.to_thread(
+            _resolve_titles, ctx, positive_anchor_movies
+        )
+        neg_rows, neg_vecs, missing_neg = await asyncio.to_thread(
+            _resolve_titles, ctx, negative_anchor_movies or []
+        )
         missing.extend(missing_neg)
 
         if not pos_rows and not neg_rows and not pos_vecs and not neg_vecs:
@@ -410,7 +426,7 @@ def _register(server: MCPServer) -> None:
             ctx.policy.temperature(),
             "score",
             "sample",
-            seed if seed is not None else 0,
+            seed if seed is not None else secrets.randbits(64),
         )
 
         return {
@@ -435,7 +451,12 @@ def _register(server: MCPServer) -> None:
             "filter_note": filter_note,
         }
 
-    @server.tool(structured_output=True)
+    @server.tool(
+        structured_output=True,
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+        ),
+    )
     async def record_rl_feedback(
         movie_id: int,
         feedback_type: str,
@@ -480,7 +501,12 @@ def _register(server: MCPServer) -> None:
             "update_count": info.update_count,
         }
 
-    @server.tool(structured_output=True)
+    @server.tool(
+        structured_output=True,
+        annotations=ToolAnnotations(
+            readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+        ),
+    )
     async def get_watch_history(limit: int = 20) -> HistoryResult:
         """Read the user's watch history: what they watched, when, and their rating.
 
@@ -501,7 +527,12 @@ def _register(server: MCPServer) -> None:
             "limit": limit,
         }
 
-    @server.tool(structured_output=True)
+    @server.tool(
+        structured_output=True,
+        annotations=ToolAnnotations(
+            readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+        ),
+    )
     async def get_index_info() -> IndexInfo:
         """Describe the loaded vector index and how far the metadata filters reach.
 
@@ -605,7 +636,9 @@ def _unresolved_payload(ctx: Context, slugs: list[str]) -> list[dict]:
 
 
 def _initialize_policy(ctx: Context, result) -> bool:
-    """Initialize S0 from the freshly loaded history, if there is one."""
+    """Initialize S0 from the freshly loaded history, unless RL feedback already moved s_t."""
+    if ctx.policy.update_count > 0:
+        return False
     rows = []
     ratings = []
     liked = []

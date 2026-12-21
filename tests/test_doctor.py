@@ -125,12 +125,11 @@ def test_server_main_explains_itself_on_a_terminal(tmp_dir, monkeypatch, capsys)
     """
     import sys
 
-    import reelith.context as ctxmod
     import reelith.server as srv
 
-    ctx = object()  # never touched: the TTY branch returns before serving
+    ctx = type("C", (), {"close": lambda self: None})()
     monkeypatch.setattr(sys, "argv", ["reelith"])
-    monkeypatch.setattr(ctxmod, "build_context", lambda *a, **k: ctx)
+    monkeypatch.setattr(srv, "build_context", lambda *a, **k: ctx)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     started = []
     monkeypatch.setattr(srv, "create_server", lambda: type(
@@ -148,3 +147,28 @@ def test_server_main_explains_itself_on_a_terminal(tmp_dir, monkeypatch, capsys)
 
 def test_bootstrap_files_are_what_doctor_expects():
     assert bootstrap.BUNDLE_FILES == ("embeddings.bin", "films.sidecar.parquet", "meta.json")
+
+
+def test_doctor_fetch_downloads_missing_index(tmp_dir, monkeypatch, capsys):
+    import json
+
+    monkeypatch.setenv("REELITH_HOME", str(tmp_dir))
+    fetched = []
+
+    def fake_fetch(target):
+        fetched.append(target)
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "meta.json").write_text(json.dumps({"films": 2, "dim": 2}))
+        (target / "embeddings.bin").write_bytes(b"\0" * (2 * 2 * 4))
+        (target / "films.sidecar.parquet").write_bytes(b"\0" * 8)
+        return target
+
+    monkeypatch.setattr(bootstrap, "build_if_missing", fake_fetch)
+    monkeypatch.setattr(
+        "httpx.get", lambda *a, **k: (_ for _ in ()).throw(ConnectionError("offline"))
+    )
+    code = doctor.run(fetch=True)
+    out = capsys.readouterr().out
+    assert fetched == [tmp_dir / "artifact"]
+    assert "Looks good" in out
+    assert code == 0

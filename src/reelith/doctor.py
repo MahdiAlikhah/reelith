@@ -24,7 +24,7 @@ def _warn(msg: str) -> None:
     print(f"  warn  {msg}")
 
 
-def run() -> int:
+def run(*, fetch: bool = False) -> int:
     """Returns a shell exit code: 0 healthy, 1 needs attention."""
     failures = 0
 
@@ -42,6 +42,12 @@ def run() -> int:
     # 2. Index present, and does it survive the size check?
     target = bootstrap.default_artifact_dir()
     print(f"\n  home: {bootstrap.home()}")
+    if fetch and not bootstrap.looks_valid(target) and not bootstrap.bootstrap_disabled():
+        try:
+            bootstrap.build_if_missing(target)
+        except RuntimeError as e:
+            _bad(str(e))
+            failures += 1
     if bootstrap.looks_valid(target):
         import json
 
@@ -95,4 +101,4 @@ def run() -> int:
 
 
 def main() -> None:
-    sys.exit(run())
+    sys.exit(run(fetch="--fetch" in sys.argv[1:]))

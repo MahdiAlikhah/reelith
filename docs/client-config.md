@@ -14,8 +14,8 @@ The server reads two environment variables:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `REELITH_ARTIFACT_DIR` | `data/artifacts/dev` | directory holding `embeddings.bin`, `films.sidecar.parquet`, `meta.json` |
-| `REELITH_STATE_DB` | `data/user_state.db` | SQLite file for your history, policy vector and metadata cache |
+| `REELITH_ARTIFACT_DIR` | `~/.reelith/artifact` | directory holding `embeddings.bin`, `films.sidecar.parquet`, `meta.json` |
+| `REELITH_STATE_DB` | `~/.reelith/user_state.db` | SQLite file for your history, policy vector and metadata cache |
 | `TMDB_API_KEY` | unset | optional; without it no TMDB client is built and `api.themoviedb.org` is never contacted |
 | `REELITH_ENABLE_LIVE_FILM_PAGES` | `1` | optional; set `0` to stop reading public Letterboxd film pages for titles outside the index |
 
@@ -56,11 +56,13 @@ over stdin/stdout.
 
 ### Verify
 
-Ask the client to list its tools. You should see exactly three:
+Ask the client to list its tools. You should see five:
 
 - `ingest_letterboxd_data`
 - `query_embedding_space`
 - `record_rl_feedback`
+- `get_watch_history`
+- `get_index_info`
 
 If it fails, run `reelith` directly in a terminal: startup errors print there and
 name the path or setting at fault. Or run the checker, which launches the server

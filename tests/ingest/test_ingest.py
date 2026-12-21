@@ -394,3 +394,38 @@ def test_zip_with_short_link_uris_matches_by_name_and_year(tmp_dir, state):
     assert result.counts.total == 1  # different short links, one film
     assert result.unresolved == []
     assert state.watched_film_ids() == {1}
+
+
+def test_zip_reads_watched_and_likes(tmp_dir, state):
+    watched_csv = (
+        "Date,Name,Year,Letterboxd URI\n"
+        "2024-01-02,Parasite,2019,https://letterboxd.com/film/parasite-2019/\n"
+        "2024-05-01,Stalker,1979,https://letterboxd.com/film/stalker/\n"
+    )
+    likes_csv = (
+        "Date,Name,Year,Letterboxd URI\n"
+        "2024-01-02,Parasite,2019,https://letterboxd.com/film/parasite-2019/\n"
+        "2024-06-01,Solaris,1972,https://letterboxd.com/film/solaris/\n"
+    )
+    z = tmp_dir / "full.zip"
+    with zipfile.ZipFile(z, "w") as arc:
+        arc.writestr("diary.csv", DIARY_CSV.encode("utf-8-sig"))
+        arc.writestr("watched.csv", watched_csv.encode("utf-8-sig"))
+        arc.writestr("likes/films.csv", likes_csv.encode("utf-8-sig"))
+
+    stub = StubArtifact(
+        {
+            "parasite-2019": (1, "Parasite", 2019),
+            "oldboy-2003": (2, "Oldboy", 2003),
+            "portrait-of-a-lady-on-fire-2019": (3, "Portrait of a Lady on Fire", 2019),
+            "stalker": (4, "Stalker", 1979),
+            "solaris": (5, "Solaris", 1972),
+        }
+    )
+    result = archive.ingest_from_zip(z, state=state, artifact=stub)
+    assert result.counts.new == 5
+    assert state.watched_film_ids() == {1, 2, 3, 4, 5}
+    by_id = {r["film_id"]: r["liked"] for r in state.rated_history()}
+    assert by_id[1] is True
+    assert by_id[5] is True
+    assert by_id[4] is False

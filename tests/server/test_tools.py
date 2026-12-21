@@ -512,3 +512,62 @@ def test_query_never_returns_its_own_anchors(client):
     slugs = {r["slug"] for r in out["results"]}
     assert not slugs & {"toy-film-000", "toy-film-001"}
     assert out["region_size"] == len(slugs) == 198
+
+
+def test_reingest_preserves_rl_policy_after_feedback(client):
+    import numpy as np
+
+    async def go():
+        async with client as c:
+            z = make_zip(client.tmp_dir / "reingest.zip")
+            first = await call(c, "ingest_letterboxd_data", local_zip_path=str(z))
+            q = await call(c, "query_embedding_space", positive_anchor_movies=["Toy Film 005"], k=3)
+            await call(
+                c,
+                "record_rl_feedback",
+                movie_id=q["results"][0]["film_id"],
+                feedback_type="accept",
+            )
+            before = client.ctx.policy.vector.copy()
+            second = await call(c, "ingest_letterboxd_data", local_zip_path=str(z))
+            after = client.ctx.policy.vector.copy()
+            return first, second, before, after
+
+    first, second, before, after = run(go())
+    assert first["policy_initialized"] is True
+    assert second["policy_initialized"] is False
+    assert np.allclose(before, after, atol=1e-9)
+
+
+def test_read_only_tools_advertise_annotations(client):
+    async def go():
+        async with client as c:
+            return {t.name: t.annotations for t in (await c.list_tools()).tools}
+
+    ann = run(go())
+    for name in ("query_embedding_space", "get_watch_history", "get_index_info"):
+        assert ann[name] is not None and ann[name].read_only_hint is True
+    for name in ("ingest_letterboxd_data", "record_rl_feedback"):
+        assert ann[name] is not None and ann[name].read_only_hint is False
+
+
+def test_unseeded_query_draws_random_seed(client, monkeypatch):
+    import secrets
+
+    seen = []
+
+    def fake_randbits(k):
+        seen.append(k)
+        return 12345
+
+    monkeypatch.setattr(secrets, "randbits", fake_randbits)
+
+    async def go():
+        async with client as c:
+            await call(c, "query_embedding_space", positive_anchor_movies=["Toy Film 000"], k=3)
+            await call(
+                c, "query_embedding_space", positive_anchor_movies=["Toy Film 000"], k=3, seed=7
+            )
+
+    run(go())
+    assert seen == [64]

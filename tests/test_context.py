@@ -50,3 +50,13 @@ def test_live_film_pages_can_be_disabled(tmp_dir, monkeypatch):
         assert ctx.resolver._letterboxd is None
     finally:
         ctx.close()
+
+
+def test_default_state_db_lives_under_reelith_home(tmp_dir, monkeypatch):
+    monkeypatch.delenv("REELITH_STATE_DB", raising=False)
+    monkeypatch.setenv("REELITH_HOME", str(tmp_dir))
+    ctx = build_context(TOY)
+    try:
+        assert (tmp_dir / "user_state.db").exists()
+    finally:
+        ctx.close()

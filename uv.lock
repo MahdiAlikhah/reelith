@@ -1557,7 +1557,7 @@ wheels = [
 
 [[package]]
 name = "reelith"
-version = "0.0.5"
+version = "0.0.8"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
@@ -1574,6 +1574,8 @@ dev = [
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
 prep = [
     { name = "huggingface-hub" },
@@ -1599,6 +1601,7 @@ dev = [
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-cov", specifier = ">=5" },
     { name = "ruff", specifier = ">=0.6" },
+    { name = "scipy", specifier = ">=1.12" },
 ]
 prep = [
     { name = "huggingface-hub", specifier = ">=0.24" },

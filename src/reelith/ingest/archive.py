@@ -23,9 +23,12 @@ from reelith.ingest.models import (
 
 DIARY_NAME = "diary.csv"
 RATINGS_NAME = "ratings.csv"
+WATCHED_NAME = "watched.csv"
+LIKES_NAME = "likes/films.csv"
 
 DIARY_COLUMNS = {"Date", "Name", "Year", "Letterboxd URI"}
 RATINGS_COLUMNS = {"Name", "Year", "Letterboxd URI", "Rating"}
+WATCHED_COLUMNS = {"Name", "Year", "Letterboxd URI"}
 
 
 class IngestError(RuntimeError):
@@ -84,26 +87,35 @@ def _entries_from(rows: list[dict[str, str]], source: str, with_date: bool) -> l
 
 
 def ingest_from_zip(zip_path: str | Path, *, state, artifact) -> IngestResult:
-    """Read diary.csv + ratings.csv from an export zip into state."""
+    """Read diary.csv, ratings.csv, watched.csv, and likes/films.csv from an export zip."""
     path = Path(zip_path)
     if not path.exists():
         raise IngestError(f"export archive not found: {path}")
 
     entries: list[RawEntry] = []
-    diary_slugs: set[str] = set()
+    seen_slugs: set[str] = set()
+    liked_slugs: set[str] = set()
     with zipfile.ZipFile(path) as archive:
         diary = _read_csv(archive, DIARY_NAME)
         ratings = _read_csv(archive, RATINGS_NAME)
-        if diary is None and ratings is None:
+        watched = _read_csv(archive, WATCHED_NAME)
+        likes = _read_csv(archive, LIKES_NAME)
+        if diary is None and ratings is None and watched is None:
             raise IngestError(
-                f"{path.name} contains neither {DIARY_NAME} nor {RATINGS_NAME}; "
+                f"{path.name} contains neither {DIARY_NAME}, {RATINGS_NAME}, nor {WATCHED_NAME}; "
                 f"members: {archive.namelist()}"
             )
+        liked_entries: list[RawEntry] = []
+        if likes is not None:
+            if likes:
+                _require(likes[0], LIKES_NAME, WATCHED_COLUMNS)
+            liked_entries = _entries_from(likes, LIKES_NAME, with_date=False)
+            liked_slugs = {e.slug for e in liked_entries}
         if diary is not None:
             if diary:
                 _require(diary[0], DIARY_NAME, DIARY_COLUMNS)
             diary_entries = _entries_from(diary, DIARY_NAME, with_date=True)
-            diary_slugs = {e.slug for e in diary_entries}
+            seen_slugs.update(e.slug for e in diary_entries)
             entries.extend(diary_entries)
         if ratings is not None:
             if ratings:
@@ -111,19 +123,45 @@ def ingest_from_zip(zip_path: str | Path, *, state, artifact) -> IngestResult:
             # Ratings-only films were watched too: NULL date, still masked. A film
             # already in the diary is NOT re-added — the diary row carries the date
             # and this row would be a duplicate event, not a second watch.
-            entries.extend(
+            rating_entries = [
                 e
                 for e in _entries_from(ratings, RATINGS_NAME, with_date=False)
-                if e.slug not in diary_slugs
-            )
+                if e.slug not in seen_slugs
+            ]
+            seen_slugs.update(e.slug for e in rating_entries)
+            entries.extend(rating_entries)
+        if watched is not None:
+            if watched:
+                _require(watched[0], WATCHED_NAME, WATCHED_COLUMNS)
+            watched_entries = [
+                e
+                for e in _entries_from(watched, WATCHED_NAME, with_date=False)
+                if e.slug not in seen_slugs
+            ]
+            seen_slugs.update(e.slug for e in watched_entries)
+            entries.extend(watched_entries)
+        if liked_entries:
+            entries.extend(e for e in liked_entries if e.slug not in seen_slugs)
 
     # Rewatches are real separate events (same slug, different date), so the key
     # stays (slug, date) among diary rows.
     deduped: dict[tuple[str, str | None], RawEntry] = {}
     for e in entries:
+        is_liked = e.liked or e.slug in liked_slugs
         key = (e.slug, e.watched_date)
         if key not in deduped:
-            deduped[key] = e
+            deduped[key] = (
+                e
+                if is_liked == e.liked
+                else RawEntry(
+                    slug=e.slug,
+                    title=e.title,
+                    year=e.year,
+                    rating=e.rating,
+                    watched_date=e.watched_date,
+                    liked=is_liked,
+                )
+            )
         else:
             prev = deduped[key]
             deduped[key] = RawEntry(
@@ -132,7 +170,7 @@ def ingest_from_zip(zip_path: str | Path, *, state, artifact) -> IngestResult:
                 year=prev.year or e.year,
                 rating=prev.rating if prev.rating is not None else e.rating,
                 watched_date=prev.watched_date,
-                liked=prev.liked or e.liked,
+                liked=prev.liked or is_liked,
             )
     unique = list(deduped.values())
 
