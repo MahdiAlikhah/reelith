@@ -9,11 +9,12 @@ from reelith.rl import history_weights
 
 def test_history_weights_uses_rating_then_liked_then_flat():
     assert history_weights([5.0, 1.0, None, None], [False, False, True, False]) == [
-        5.0,
+        2.0,
+        -0.75,
         1.0,
-        4.0,
-        1.0,
+        0.0,
     ]
+    assert history_weights([None, None], [False, False]) == [1.0, 1.0]
 
 
 def test_rated_history_keeps_one_row_per_film(tmp_dir):

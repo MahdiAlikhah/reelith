@@ -77,12 +77,20 @@ def test_weight_length_mismatch_rejected(policy, eng):
 
 
 def test_history_weights_rule():
-    assert history_weights([5.0, None, None, 2.5], [False, True, False, True]) == [
-        5.0,
-        4.0,
+    assert history_weights([5.0, 1.0, None, None, 2.5], [False, False, True, False, True]) == [
+        2.0,
+        -0.75,
         1.0,
-        2.5,
+        0.0,
+        0.5,
     ]
+    # Purely unrated/neutral history falls back to flat 1.0 weights.
+    assert history_weights([None, 3.0], [False, False]) == [1.0, 1.0]
+
+
+def test_cancelling_weights_fall_back_to_flat_centroid(policy, eng):
+    policy.initialize_from_history([0, 0], eng, [2.0, -2.0])
+    assert np.allclose(policy.vector, np.asarray(eng.centroid([0, 0], None)), atol=1e-6)
 
 
 def test_policy_persists_across_instances(state, art, eng):

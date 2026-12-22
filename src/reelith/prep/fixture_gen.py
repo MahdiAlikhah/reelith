@@ -38,6 +38,9 @@ def build_fixture(outdir: str | Path) -> Path:
                     "director": directors[c % len(directors)],
                     "genres": genres[c % len(genres)],
                     "themes": [f"cluster-{c}"],
+                    "imdb_id": f"tt{1000000 + idx}",
+                    "rating_count": 100 + idx,
+                    "cast": [f"Actor {c}A", f"Actor {c}B"],
                 }
             )
 

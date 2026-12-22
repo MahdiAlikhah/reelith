@@ -96,3 +96,24 @@ def test_schema_version_mismatch_raises_and_releases_handle(tmp_dir):
     # The failed open must not hold the file: it has to be deletable.
     path.unlink()
     assert not path.exists()
+
+
+def test_rebind_film_ids_remaps_by_slug_and_is_idempotent(store):
+    store.upsert_watch_events(
+        [
+            ev("film-a", film_id=10),
+            ev("film-gone", film_id=20),
+            ev("film-unres", film_id=None),
+        ]
+    )
+
+    class StubArt:
+        def by_slug(self, slug):
+            mapping = {"film-a": 999, "film-unres": 888}
+            return type("F", (), {"film_id": mapping[slug]})() if slug in mapping else None
+
+    rebound, unresolved = store.rebind_film_ids(StubArt())
+    assert (rebound, unresolved) == (2, 1)
+    assert store.watched_film_ids() == {888, 999}
+    # Second run is a no-op.
+    assert store.rebind_film_ids(StubArt()) == (0, 1)

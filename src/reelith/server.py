@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 from typing import TypedDict
 
+import numpy as np
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from mcp.types import ToolAnnotations
@@ -55,12 +56,25 @@ class MissingAnchor(TypedDict):
     reason: str
 
 
+class Attribution(TypedDict):
+    title: str
+    film_id: int | None
+    similarity: float
+
+
 class Recommendation(TypedDict):
     film_id: int
     slug: str
     title: str
     year: int | None
     score: float
+    director: str | None
+    genres: list[str]
+    runtime_minutes: int | None
+    imdb_id: str | None
+    imdb_url: str | None
+    because: Attribution | None
+    because_history: Attribution | None
 
 
 class QueryResult(TypedDict):
@@ -195,10 +209,7 @@ def _register_resources(server: MCPServer) -> None:
         "reelith://films/{slug}",
         name="film",
         title="Film record",
-        description=(
-            "One film as the index sees it. Only `year` is populated for some "
-            "films; the artifact has no genres, director or runtime."
-        ),
+        description="One film record as the index sees it (unpopulated fields are null/empty).",
         mime_type="application/json",
     )
     def film(slug: str) -> str:
@@ -217,6 +228,10 @@ def _register_resources(server: MCPServer) -> None:
                 "runtime_minutes": found.runtime_minutes,
                 "director": found.director,
                 "genres": list(found.genres),
+                "cast": list(found.cast),
+                "imdb_id": found.imdb_id,
+                "imdb_url": _imdb_url(found.imdb_id),
+                "rating_count": found.rating_count,
             },
             indent=2,
         )
@@ -324,6 +339,7 @@ def _register(server: MCPServer) -> None:
         negative_anchor_movies: list[str] | None = None,
         k: int = DEFAULT_K,
         director: str | None = None,
+        genre: str | None = None,
         year_min: int | None = None,
         year_max: int | None = None,
         runtime_max_minutes: int | None = None,
@@ -335,8 +351,8 @@ def _register(server: MCPServer) -> None:
         Anchors are film titles you name yourself from the user's mood — never
         mood words. `missing_anchors` lists titles outside the local index.
 
-        `director` and `runtime_max_minutes` need metadata the index may not
-        carry; `filter_note` explains a filter that matched nothing.
+        `director`, `genre`, and `runtime_max_minutes` need metadata the index
+        may not carry; `filter_note` explains a filter that matched nothing.
         """
         ctx = _ctx()
         if not positive_anchor_movies:
@@ -346,10 +362,10 @@ def _register(server: MCPServer) -> None:
         if year_min is not None and year_max is not None and year_min > year_max:
             raise ToolError(f"year_min {year_min} is after year_max {year_max}")
 
-        pos_rows, pos_vecs, missing = await asyncio.to_thread(
+        pos_rows, pos_vecs, missing, pos_anchors = await asyncio.to_thread(
             _resolve_titles, ctx, positive_anchor_movies
         )
-        neg_rows, neg_vecs, missing_neg = await asyncio.to_thread(
+        neg_rows, neg_vecs, missing_neg, _ = await asyncio.to_thread(
             _resolve_titles, ctx, negative_anchor_movies or []
         )
         missing.extend(missing_neg)
@@ -369,10 +385,12 @@ def _register(server: MCPServer) -> None:
 
         restrict = None
         filter_note = ""
-        if any(v is not None for v in (director, year_min, year_max, runtime_max_minutes)):
+        if any(
+            v is not None for v in (director, genre, year_min, year_max, runtime_max_minutes)
+        ):
             # A filter over a field the artifact does not carry would silently
             # return nothing, which reads as "no such films exist". Say so.
-            filter_note = _filter_coverage_note(ctx, director, runtime_max_minutes)
+            filter_note = _filter_coverage_note(ctx, director, runtime_max_minutes, genre)
             if filter_note:
                 return {
                     "results": [],
@@ -383,6 +401,7 @@ def _register(server: MCPServer) -> None:
                 }
             restrict = ctx.artifact.rows_matching(
                 director=director,
+                genre=genre,
                 year_min=year_min,
                 year_max=year_max,
                 runtime_max=runtime_max_minutes,
@@ -429,16 +448,26 @@ def _register(server: MCPServer) -> None:
             seed if seed is not None else secrets.randbits(64),
         )
 
+        anchor_pool = _pack_candidates(pos_anchors)
+        history_pool = _pack_candidates(_liked_history_candidates(ctx))
+
         return {
             # The engine returns draw order (Hilbert sequence), which is what the
             # sampler means; a reader expects best-first, so sort for presentation.
             "results": [
                 {
-                    "film_id": ctx.artifact.films[row].film_id,
-                    "slug": ctx.artifact.films[row].slug,
-                    "title": ctx.artifact.films[row].title,
-                    "year": ctx.artifact.films[row].year,
+                    "film_id": (f := ctx.artifact.films[row]).film_id,
+                    "slug": f.slug,
+                    "title": f.title,
+                    "year": f.year,
                     "score": round(float(score), 4),
+                    "director": f.director,
+                    "genres": list(f.genres),
+                    "runtime_minutes": f.runtime_minutes,
+                    "imdb_id": f.imdb_id,
+                    "imdb_url": _imdb_url(f.imdb_id),
+                    "because": _best_match(ctx.artifact.matrix[row], anchor_pool),
+                    "because_history": _best_match(ctx.artifact.matrix[row], history_pool),
                 }
                 for row, score in sorted(
                     zip(result.rows, result.scores, strict=True),
@@ -554,24 +583,35 @@ def _register(server: MCPServer) -> None:
                 "runtime_minutes": sum(1 for f in films if f.runtime_minutes is not None),
                 "director": sum(1 for f in films if f.director is not None),
                 "genres": sum(1 for f in films if f.genres),
+                "cast": sum(1 for f in films if f.cast),
+                "imdb_id": sum(1 for f in films if f.imdb_id is not None),
                 "total": len(films),
             },
         }
 
 
+def _imdb_url(imdb_id: str | None) -> str | None:
+    return f"https://www.imdb.com/title/{imdb_id}/" if imdb_id else None
+
+
 def _filter_coverage_note(
-    ctx: Context, director: str | None, runtime_max_minutes: int | None
+    ctx: Context,
+    director: str | None,
+    runtime_max_minutes: int | None,
+    genre: str | None = None,
 ) -> str:
     """Explain a filter that the artifact cannot support, or "".
 
-    The bundled index carries `year` for a minority of films and no
-    `director`/`runtime_minutes` at all, so filtering on those fields yields
-    zero rows for a reason that has nothing to do with the user's taste.
+    An older index (data-v1) carries `year` for a minority of films and no
+    `director`/`runtime_minutes`/`genres` at all, so filtering on those fields
+    yields zero rows for a reason that has nothing to do with the user's taste.
     """
     films = ctx.artifact.films
     unsupported = []
     if director is not None and not any(f.director for f in films):
         unsupported.append("director")
+    if genre is not None and not any(getattr(f, "genres", None) for f in films):
+        unsupported.append("genre")
     if runtime_max_minutes is not None and not any(f.runtime_minutes for f in films):
         unsupported.append("runtime_minutes")
     if not unsupported:
@@ -583,7 +623,7 @@ def _filter_coverage_note(
 
 
 def _resolve_titles(ctx: Context, titles: list[str]):
-    """Titles -> (rows, synthetic vectors, structured misses).
+    """Titles -> (rows, synthetic vectors, structured misses, attribution candidates).
 
     Imputed anchors have no row in the mmap, so they travel as vectors and are
     folded into the query by `Policy.build_query`.
@@ -595,6 +635,7 @@ def _resolve_titles(ctx: Context, titles: list[str]):
     rows: list[int] = []
     vecs: list[list[float]] = []
     missing: list[dict] = []
+    anchors: list[tuple[str, int | None, np.ndarray]] = []
     for title in titles:
         name, year = split_title_year(title)
         try:
@@ -604,9 +645,50 @@ def _resolve_titles(ctx: Context, titles: list[str]):
             continue
         if anchor.row is not None:
             rows.append(anchor.row)
+            film = ctx.artifact.films[anchor.row]
+            anchors.append((film.title, film.film_id, ctx.artifact.matrix[anchor.row]))
         elif anchor.synthetic is not None:
-            vecs.append(list(anchor.synthetic))
-    return rows, vecs, missing
+            syn = list(anchor.synthetic)
+            vecs.append(syn)
+            v = np.asarray(syn, dtype=np.float32)
+            norm = float(np.linalg.norm(v))
+            anchors.append((anchor.title, None, v / norm if norm > 0 else v))
+    return rows, vecs, missing, anchors
+
+
+def _liked_history_candidates(ctx: Context) -> list[tuple[str, int | None, np.ndarray]]:
+    """Resolved 4★+ or liked films from the user's history for `because_history`."""
+    out: list[tuple[str, int | None, np.ndarray]] = []
+    for event in ctx.state.rated_history():
+        if not event["liked"] and (event["rating"] is None or event["rating"] < 4.0):
+            continue
+        film = ctx.artifact.by_film_id(event["film_id"])
+        if film is not None:
+            out.append((film.title, film.film_id, ctx.artifact.matrix[film.row]))
+    return out
+
+
+def _pack_candidates(
+    items: list[tuple[str, int | None, np.ndarray]],
+) -> tuple[list[str], list[int | None], np.ndarray | None]:
+    if not items:
+        return [], [], None
+    titles = [t for t, _, _ in items]
+    ids = [fid for _, fid, _ in items]
+    mat = np.asarray([v for _, _, v in items], dtype=np.float32)
+    return titles, ids, mat
+
+
+def _best_match(
+    vec: np.ndarray,
+    pool: tuple[list[str], list[int | None], np.ndarray | None],
+) -> Attribution | None:
+    titles, ids, mat = pool
+    if mat is None:
+        return None
+    sims = mat @ vec
+    i = int(np.argmax(sims))
+    return {"title": titles[i], "film_id": ids[i], "similarity": round(float(sims[i]), 4)}
 
 
 TITLE_YEAR_RE = re.compile(r"^(?P<title>.+?)\s*\((?P<year>(?:18|19|20)\d{2})\)\s*$")

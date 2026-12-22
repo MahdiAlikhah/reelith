@@ -108,8 +108,49 @@ about the anchors.
    ratings per film (2 in the raw file) cap how sharp any vector can be.
    data-v2 (263,100 users, median 71 ratings/film) is the fix.
 
+## Held-out user evaluation & taste math (v3)
+
+In-sample numbers above trained on the same users they scored. With `--holdout`,
+`prep/evaluate.py` fits sparse SVD on 80% of users (5,216) and scores the
+strictly held-out 20% (1,303 users, 500 sampled, k=50):
+
+```bash
+python -m reelith.prep.evaluate --raw data/raw/lb10m/train.parquet --holdout --json
+```
+
+### Factorization sweep (held-out, dim=64)
+
+| Variant | `recall@50` | `popularity_recall` | `coverage` | `head_share` |
+|---|---|---|---|---|
+| user-center, `s^1.0` (v2) | 0.1751 | 0.1371 | 0.0171 | 0.7955 |
+| **user-center, `s^0.5` (shipped)** | **0.1937** | **0.1371** | **0.0270** | **0.6379** |
+| user-center, `s^0.6` | 0.1943 | 0.1371 | 0.0236 | 0.6940 |
+| user-center, `s^0.4` | 0.1904 | 0.1371 | 0.0310 | 0.5746 |
+| user-center, `s^0.5`, IDF `0.25` | 0.1835 | 0.1371 | 0.0188 | 0.8033 |
+| double-center (user + item), `s^0.5` | 0.1626 | 0.1371 | 0.0247 | 0.5920 |
+
+Switching `u * s` to `u * sqrt(s)` in `prep/sparse_svd.py` raises held-out recall
+by +10.6% (+41% over popularity), lifts coverage by +58%, and drops head share
+by 16 points. Double-centering and IDF weighting were rejected by the data.
+
+### History `S₀` weighting (held-out, on `s^0.5`)
+
+| Scheme | `recall@50` |
+|---|---|
+| Raw positive rating `0.5..5.0` (old `history_weights`) | 0.1421 |
+| User-mean centered (`rating - user_mean`) | 0.1720 |
+| Symmetric pivot (`rating - 3.0`) | 0.1846 |
+| **Asymmetric signed (`>=3.5`: `r-3`, `<=2`: `0.5*(r-2.5)`, mid `0`)** | **0.1929** |
+
+Raw positive weights pulled `S₀` toward 0.5★–2.0★ dislikes and barely beat the
+popularity floor (`0.1421` vs `0.1371`). Asymmetric signed weights lift held-out
+`S₀` recall by +35.7% while actively repelling disliked films.
+
+Also tested and skipped: softmax mood-local attention over history vs global `S₀`
+on single-anchor held-out recall (`0.0642–0.0707` vs `0.0740` for global `S₀`).
+
 ## Gate for data-v2
 
-A v2 build must beat `recall 0.1778` **and** `popularity_recall 0.1366`, with
-`coverage` above 0.0226. If it does not, it is not an improvement and should not
-be published.
+A v2 build must beat `recall 0.1937` (held-out) **and** `popularity_recall`, with
+`coverage` above `0.0270`. If it does not, it is not an improvement and should
+not be published.

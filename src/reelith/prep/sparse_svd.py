@@ -70,8 +70,9 @@ def embed_films_sparse(
 
     u, s, _ = svds(centered, k=k, random_state=seed)
     # svds returns ascending singular values; keep the largest first.
+    # sqrt(s) dampens leading axes: +11% held-out recall, +58% coverage (docs/QUALITY.md).
     order = np.argsort(-s)
-    embedding = u[:, order] * s[order]
+    embedding = u[:, order] * np.sqrt(s[order])
 
     norms = np.linalg.norm(embedding, axis=1, keepdims=True)
     norms[norms == 0] = 1.0

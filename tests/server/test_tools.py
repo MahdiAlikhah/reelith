@@ -160,8 +160,26 @@ def test_query_result_shape(client):
 
     out = run(go())
     for r in out["results"]:
-        assert set(r) == {"film_id", "slug", "title", "year", "score"}
+        assert set(r) == {
+            "film_id",
+            "slug",
+            "title",
+            "year",
+            "score",
+            "director",
+            "genres",
+            "runtime_minutes",
+            "imdb_id",
+            "imdb_url",
+            "because",
+            "because_history",
+        }
         assert -1.0 <= r["score"] <= 1.0
+        assert r["imdb_url"] == f"https://www.imdb.com/title/{r['imdb_id']}/"
+        assert r["because"]["title"] == "Toy Film 000"
+        assert r["because"]["film_id"] == 1000
+        assert -1.0 <= r["because"]["similarity"] <= 1.0
+        assert r["because_history"] is None
 
 
 def test_query_results_are_best_first(client):
@@ -571,3 +589,114 @@ def test_unseeded_query_draws_random_seed(client, monkeypatch):
 
     run(go())
     assert seen == [64]
+
+
+def test_query_genre_filter_and_coverage(client):
+    async def go():
+        async with client as c:
+            res = await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Toy Film 000"],
+                genre="sci-fi",
+                k=5,
+            )
+            info = await call(c, "get_index_info")
+            return res, info
+
+    res, info = run(go())
+    assert res["results"]
+    assert all("sci-fi" in r["genres"] for r in res["results"])
+    assert info["filter_coverage"]["imdb_id"] == 200
+    assert info["filter_coverage"]["cast"] == 200
+
+
+def test_because_picks_closest_anchor_and_history_match(client):
+    """Clusters 0 (rows 0..24) and 4 (rows 100..124) are distinct; attribution must agree."""
+    from reelith.state import WatchEvent
+
+    async def go():
+        async with client as c:
+            art = client.ctx.artifact
+            # Add a 5-star history watch in cluster 0 and a 1-star watch in cluster 4.
+            f_like = art.films[2]
+            f_hate = art.films[102]
+            client.ctx.state.upsert_watch_events(
+                [
+                    WatchEvent(
+                        film_id=f_like.film_id,
+                        slug=f_like.slug,
+                        title=f_like.title,
+                        rating=5.0,
+                    ),
+                    WatchEvent(
+                        film_id=f_hate.film_id,
+                        slug=f_hate.slug,
+                        title=f_hate.title,
+                        rating=1.0,
+                    ),
+                ]
+            )
+            # Query anchored on cluster 0 and cluster 4; results from cluster 0 attribute to
+            # Toy Film 000 (not 100) and because_history attributes to the 5-star film only.
+            return await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Toy Film 000", "Toy Film 100"],
+                k=10,
+                seed=7,
+            )
+
+    out = run(go())
+    assert out["results"]
+    for r in out["results"]:
+        row = client.ctx.artifact.by_film_id(r["film_id"]).row
+        if row < 25:
+            assert r["because"]["title"] == "Toy Film 000"
+        elif 100 <= row < 125:
+            assert r["because"]["title"] == "Toy Film 100"
+        # 1-star film must never be cited as `because_history`.
+        assert r["because_history"]["title"] == "Toy Film 002"
+
+
+def test_because_handles_synthetic_anchor_and_no_positive_anchor(client, monkeypatch):
+    from reelith.oov import ResolvedAnchor
+
+    art = client.ctx.artifact
+    syn_vec = art.matrix[0].tolist()
+    orig_resolve = client.ctx.resolver.resolve
+
+    def fake_resolve(name, year=None):
+        if name == "Synthetic Film":
+            return ResolvedAnchor(title=name, synthetic=syn_vec, provenance=[1000])
+        return orig_resolve(name, year)
+
+    monkeypatch.setattr(client.ctx.resolver, "resolve", fake_resolve)
+
+    async def go():
+        async with client as c:
+            syn = await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Synthetic Film"],
+                k=3,
+                seed=1,
+            )
+            neg_only = await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Zzz Not A Film"],
+                negative_anchor_movies=["Toy Film 000"],
+                k=3,
+                seed=1,
+            )
+            return syn, neg_only
+
+    syn, neg_only = run(go())
+    assert syn["results"]
+    assert all(
+        r["because"]["title"] == "Synthetic Film" and r["because"]["film_id"] is None
+        for r in syn["results"]
+    )
+    assert neg_only["results"]
+    assert all(r["because"] is None for r in neg_only["results"])

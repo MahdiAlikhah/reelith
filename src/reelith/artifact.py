@@ -6,6 +6,7 @@ engine, so parsing lives here once and both sides read the same rules.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import struct
@@ -34,6 +35,12 @@ def normalize_title(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", folded.lower())
 
 
+def slug_film_id(slug: str) -> int:
+    """Stable 63-bit positive integer id derived from a film's Letterboxd slug."""
+    digest = hashlib.blake2b(slug.strip().lower().encode("utf-8"), digest_size=8).digest()
+    return (int.from_bytes(digest, "big") & ((1 << 63) - 1)) or 1
+
+
 @dataclass(frozen=True)
 class Film:
     film_id: int
@@ -46,6 +53,9 @@ class Film:
     genres: tuple[str, ...]
     themes: tuple[str, ...]
     hilbert_rank: int
+    imdb_id: str | None = None
+    rating_count: int | None = None
+    cast: tuple[str, ...] = ()
 
 
 class Artifact:
@@ -84,6 +94,10 @@ class Artifact:
         self.matrix = matrix.reshape(n_rows, dim).astype(np.float32, copy=False)
 
         table = pq.read_table(sidecar).to_pydict()
+        n = len(table["film_id"])
+        imdb_ids = table.get("imdb_id")
+        rating_counts = table.get("rating_count")
+        casts = table.get("cast")
         films = [
             Film(
                 film_id=int(table["film_id"][i]),
@@ -96,8 +110,15 @@ class Artifact:
                 genres=tuple(table["genres"][i] or ()),
                 themes=tuple(table["themes"][i] or ()),
                 hilbert_rank=int(table["hilbert_rank"][i]),
+                imdb_id=imdb_ids[i] if imdb_ids is not None else None,
+                rating_count=(
+                    int(rating_counts[i])
+                    if rating_counts is not None and rating_counts[i] is not None
+                    else None
+                ),
+                cast=tuple(casts[i] or ()) if casts is not None else (),
             )
-            for i in range(len(table["film_id"]))
+            for i in range(n)
         ]
         if len(films) != n_rows:
             raise ArtifactError(f"{sidecar.name} has {len(films)} rows, matrix has {n_rows}")
@@ -259,12 +280,16 @@ class Artifact:
         year_min: int | None = None,
         year_max: int | None = None,
         runtime_max: int | None = None,
+        genre: str | None = None,
     ) -> np.ndarray:
         """Rows passing the hard metadata filters the LLM supplies."""
         out = []
         d = director.casefold() if director else None
+        g = genre.casefold() if genre else None
         for f in self.films:
             if d and (not f.director or d not in f.director.casefold()):
+                continue
+            if g and not any(g in fg.casefold() for fg in f.genres):
                 continue
             if year_min is not None and (f.year is None or f.year < year_min):
                 continue

@@ -23,17 +23,23 @@ uv run python -m reelith.prep build \
     --seed 42
 ```
 
-## Full artifact (145M ratings, ~159k films)
+## Full artifact — data-v2 (145M ratings, ~159k films, metadata)
+
+Uses `titouann/letterboxd-140M-movies-ratings-2026` (CC BY-NC 4.0) with sparse
+user-centered SVD (`u * sqrt(s)`, vectorized Arrow loading, never allocates a
+dense films × users matrix):
 
 ```bash
-uv sync --group prep
-uv run python -m reelith.prep build \
-    --dataset titouann/letterboxd-140M-movies-ratings-2026 \
-    --outdir data/artifacts/full \
-    --seed 42
+python -m reelith.prep fetch-v2
+python -m reelith.prep inspect-v2
+# Fail-fast smoke on 5k users first:
+python -m reelith.prep v2 --outdir data/artifacts/v2-sample --sample-users 5000
+# Full build:
+python -m reelith.prep v2 --outdir data/artifacts/v2
+# Gate check (must beat docs/QUALITY.md held-out recall & coverage):
+python -m reelith.prep.evaluate --raw data/raw/lb145m/ratings.parquet --holdout --json
 ```
 
-Expect a multi-GB download into `data/raw/` and a long single-threaded ALS run.
 Nothing in `data/` is committed.
 
 ## Stages

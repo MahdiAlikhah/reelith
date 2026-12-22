@@ -22,7 +22,8 @@ ALPHA_DEFAULT = 0.7
 TAU_BASE = 0.15
 TAU_FLOOR = 0.03
 TAU_DECAY_PER_ACCEPT = 10.0
-LIKED_ONLY_WEIGHT = 4.0
+RATING_PIVOT = 3.0
+LIKED_ONLY_WEIGHT = 1.0  # equivalent to 4★ on the centered scale
 UNRATED_WEIGHT = 1.0
 NEGATIVE_WEIGHT = 0.5
 
@@ -104,9 +105,13 @@ class Policy:
         if len(weights) != len(rows):
             raise ValueError(f"{len(weights)} weights for {len(rows)} rows")
 
-        computed = (
-            engine.centroid(rows, None) if _is_flat(weights) else engine.centroid(rows, weights)
-        )
+        try:
+            computed = (
+                engine.centroid(rows, None) if _is_flat(weights) else engine.centroid(rows, weights)
+            )
+        except ValueError:
+            # Signed weights cancelled to zero; fall back to flat centroid.
+            computed = engine.centroid(rows, None)
         self._s = _unit(np.asarray(computed, dtype=np.float64))
         self._persist()
 
@@ -193,13 +198,19 @@ def _is_flat(weights) -> bool:
 
 
 def history_weights(ratings: list[float | None], liked: list[bool]) -> list[float]:
-    """Per-row S₀ weights: rating if rated, 4.0 if liked-only, else 1.0."""
-    out = []
+    """Signed S₀ weights: >=3.5★ pulls, <=2★ softly repels, middle/unrated stays neutral.
+
+    Falls back to flat 1.0 weights when nothing carries a non-zero signal
+    (purely unrated history or all 2.5–3★ ratings).
+    """
+    out: list[float] = []
     for rating, is_liked in zip(ratings, liked, strict=True):
-        if rating is not None:
-            out.append(float(rating))
-        elif is_liked:
-            out.append(LIKED_ONLY_WEIGHT)
+        if rating is None:
+            out.append(LIKED_ONLY_WEIGHT if is_liked else 0.0)
+        elif rating >= 3.5:
+            out.append(float(rating) - RATING_PIVOT + (0.5 if is_liked else 0.0))
+        elif rating <= 2.0:
+            out.append(0.5 * (float(rating) - 2.5))
         else:
-            out.append(UNRATED_WEIGHT)
-    return out
+            out.append(0.5 if is_liked else 0.0)
+    return out if any(w != 0.0 for w in out) else [UNRATED_WEIGHT] * len(out)

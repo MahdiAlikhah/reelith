@@ -49,6 +49,14 @@ def test_weighted_centroid_matches_numpy(eng, art):
     assert np.allclose(eng.centroid(rows, weights), expected, atol=1e-5)
 
 
+def test_signed_weights_summing_to_zero_work(eng, art):
+    rows = [0, 100]
+    weights = [2.0, -2.0]
+    expected = (art.matrix[rows] * np.array(weights)[:, None]).sum(axis=0)
+    expected /= np.linalg.norm(expected)
+    assert np.allclose(eng.centroid(rows, weights), expected, atol=1e-5)
+
+
 def test_empty_centroid_raises(eng):
     with pytest.raises(ValueError, match="empty"):
         eng.centroid([])

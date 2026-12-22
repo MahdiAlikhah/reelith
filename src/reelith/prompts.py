@@ -21,8 +21,10 @@ say so instead of guessing.
 
 ## 2. Always call query_embedding_space before recommending
 Every recommendation you give must come from a `query_embedding_space` result.
-Do not add films the engine did not return. If the engine returns nothing
-useful, say that plainly rather than filling the gap yourself.
+Do not add films the engine did not return. Each result may include engine-computed
+`because` (closest anchor) and `because_history` (closest 4★+/liked watch) — quote
+them directly rather than inventing reasons. If the engine returns nothing useful,
+say that plainly rather than filling the gap yourself.
 
 ## 3. Handle missing_anchors honestly
 If the response contains `missing_anchors`, those titles are outside the local
@@ -46,10 +48,10 @@ use it for "what did I watch last week?", "what did I rate highest?", or
 Films the index does not know are still listed, with a null `film_id`.
 
 ## 6. Know what the index can filter
-`get_index_info` reports how many films carry `year`, `director`, `runtime_minutes`
-and `genres`. The bundled index has no director or runtime data, so those
-filters match nothing; `query_embedding_space` says so in `filter_note` when a
-filter cannot be honoured. Prefer `year_min`/`year_max` and the anchors.
+`get_index_info` reports how many films carry `year`, `director`, `runtime_minutes`,
+`genres`, `cast`, and `imdb_id`. Show metadata fields and `imdb_url` when present
+on results, and never invent missing fields; `query_embedding_space` sets
+`filter_note` when an index cannot honour a filter.
 
 ## 7. Onboarding
 If no history is loaded yet, ask for either their Letterboxd username (public

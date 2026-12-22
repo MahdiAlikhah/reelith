@@ -180,6 +180,33 @@ class StateStore:
             ).fetchall()
         return {int(r["film_id"]) for r in rows}
 
+    def rebind_film_ids(self, artifact) -> tuple[int, int]:
+        """Re-map stored watch events to `artifact`'s film_ids by slug.
+
+        Keeps history intact when upgrading between indexes (e.g. data-v1 -> data-v2).
+        Returns `(rebound_slugs, unresolved_slugs)`.
+        """
+        rebound = unresolved = 0
+        with self._lock:
+            rows = self._conn.execute("SELECT DISTINCT slug, film_id FROM watch_event").fetchall()
+            updates: list[tuple[int | None, str]] = []
+            for r in rows:
+                slug = r["slug"]
+                film = artifact.by_slug(slug)
+                target_id = film.film_id if film is not None else None
+                if target_id is None:
+                    unresolved += 1
+                if r["film_id"] != target_id:
+                    updates.append((target_id, slug))
+                    if target_id is not None:
+                        rebound += 1
+            if updates:
+                self._conn.executemany(
+                    "UPDATE watch_event SET film_id = ? WHERE slug = ?", updates
+                )
+                self._conn.commit()
+        return rebound, unresolved
+
     def rated_history(self) -> list[dict]:
         """Every resolved watch with its rating and like flag, newest first.
 

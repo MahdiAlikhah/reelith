@@ -21,6 +21,9 @@ SIDECAR_COLUMNS = (
     "director",
     "genres",
     "themes",
+    "imdb_id",
+    "rating_count",
+    "cast",
 )
 
 
@@ -51,17 +54,23 @@ def write_artifact(
     header = HEADER.pack(MAGIC, VERSION, m.shape[0], m.shape[1])
     (out / "embeddings.bin").write_bytes(header + m.tobytes())
 
+    str_list = pa.list_(pa.string())
     table = pa.table(
         {
-            "film_id": [int(f["film_id"]) for f in films],
-            "slug": [f["slug"] for f in films],
-            "title": [f["title"] for f in films],
-            "year": [f.get("year") for f in films],
-            "runtime_minutes": [f.get("runtime_minutes") for f in films],
-            "director": [f.get("director") for f in films],
-            "genres": [list(f.get("genres") or ()) for f in films],
-            "themes": [list(f.get("themes") or ()) for f in films],
-            "hilbert_rank": ranks.tolist(),
+            "film_id": pa.array([int(f["film_id"]) for f in films], type=pa.int64()),
+            "slug": pa.array([f["slug"] for f in films], type=pa.string()),
+            "title": pa.array([f["title"] for f in films], type=pa.string()),
+            "year": pa.array([f.get("year") for f in films], type=pa.int64()),
+            "runtime_minutes": pa.array(
+                [f.get("runtime_minutes") for f in films], type=pa.int64()
+            ),
+            "director": pa.array([f.get("director") for f in films], type=pa.string()),
+            "genres": pa.array([list(f.get("genres") or ()) for f in films], type=str_list),
+            "themes": pa.array([list(f.get("themes") or ()) for f in films], type=str_list),
+            "hilbert_rank": pa.array(ranks.tolist(), type=pa.int64()),
+            "imdb_id": pa.array([f.get("imdb_id") for f in films], type=pa.string()),
+            "rating_count": pa.array([f.get("rating_count") for f in films], type=pa.int64()),
+            "cast": pa.array([list(f.get("cast") or ()) for f in films], type=str_list),
         }
     )
     pq.write_table(table, out / "films.sidecar.parquet")

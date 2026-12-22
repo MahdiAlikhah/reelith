@@ -167,7 +167,6 @@ impl Engine {
             }
         }
         let mut acc = vec![0.0f64; self.dim];
-        let mut total = 0.0f64;
         for (i, &r) in rows.iter().enumerate() {
             if r >= self.n_rows {
                 return Err(EngineError::OutOfRange {
@@ -176,12 +175,11 @@ impl Engine {
                 });
             }
             let w = weights.map_or(1.0, |ws| ws[i]);
-            total += w;
             for (d, &v) in self.row(r).iter().enumerate() {
                 acc[d] += w * v as f64;
             }
         }
-        if total == 0.0 {
+        if acc.iter().map(|x| x * x).sum::<f64>() == 0.0 {
             return Err(EngineError::Empty("weighted centroid".into()));
         }
         Ok(normalize(&acc))
@@ -317,6 +315,16 @@ mod tests {
         let e = Engine::open(&p, 2, 2, &[0, 1]).unwrap();
         let c = e.centroid(&[0, 1], Some(&[3.0, 1.0])).unwrap();
         assert!(c[0] > c[1]);
+    }
+
+    #[test]
+    fn signed_weights_summing_to_zero_still_point_away_from_negative() {
+        let rows = vec![unit(vec![1.0, 0.0]), unit(vec![0.0, 1.0])];
+        let p = tmp("signed_centroid.bin");
+        write_artifact(&p, &rows);
+        let e = Engine::open(&p, 2, 2, &[0, 1]).unwrap();
+        let c = e.centroid(&[0, 1], Some(&[2.0, -2.0])).unwrap();
+        assert!(c[0] > 0.7 && c[1] < -0.7);
     }
 
     #[test]

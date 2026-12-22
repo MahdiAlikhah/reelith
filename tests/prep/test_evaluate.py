@@ -66,3 +66,27 @@ def test_load_ratings_accepts_both_layouts(tmp_dir):
         users, rows, ratings = load_ratings(path, art)
         assert list(users) == [1] and list(ratings) == [4.0]
         assert list(rows) == [art.films[0].row]
+
+
+def test_evaluate_holdout_splits_users_and_beats_popularity(tmp_dir):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from reelith.prep.evaluate import evaluate_holdout
+
+    rng = np.random.default_rng(7)
+    users, mids, ratings = [], [], []
+    # Two disjoint taste groups of 30 films; 40 users each rate 20 films in one group.
+    for u in range(80):
+        base = 0 if u < 40 else 30
+        for f in rng.choice(30, 20, replace=False) + base:
+            users.append(u)
+            mids.append(int(f))
+            ratings.append(float(rng.choice([1.0, 4.5, 5.0])))
+
+    raw = tmp_dir / "ratings.parquet"
+    pq.write_table(pa.table({"user": users, "movie_id": mids, "rating": ratings}), raw)
+
+    res = evaluate_holdout(raw, dim=8, k=15, sample=20, holdout_frac=0.25, seed=42)
+    assert res["train_users"] == 60 and res["test_users"] == 20
+    assert res["recall"] > res["popularity_recall"]

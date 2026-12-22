@@ -126,22 +126,100 @@ def load_ratings(raw: Path, artifact: Artifact):
     return users, rows[known], ratings
 
 
+def evaluate_holdout(
+    raw: Path,
+    *,
+    dim: int = 64,
+    min_ratings: int = 3,
+    k: int = 50,
+    sample: int = 500,
+    holdout_frac: float = 0.2,
+    seed: int = 42,
+) -> dict:
+    """Train sparse SVD on (1 - holdout_frac) of users, evaluate on the held-out rest."""
+    from reelith.prep import sparse_svd
+
+    schema = set(pq.read_schema(raw).names)
+    if {"user_id", "film_slug"} <= schema:
+        user_col, film_col = "user_id", "film_slug"
+    else:
+        user_col, film_col = "user", "movie_id"
+    table = pq.read_table(raw, columns=[user_col, film_col, "rating"]).combine_chunks()
+
+    users_raw = table[user_col].to_numpy()
+    films_enc = table[film_col].chunk(0).dictionary_encode()
+    f_idx = films_enc.indices.to_numpy()
+    ratings = table["rating"].to_numpy().astype(np.float32)
+
+    counts = np.bincount(f_idx, minlength=len(films_enc.dictionary))
+    keep = counts >= min_ratings
+    kept_ids = np.flatnonzero(keep)
+    order = np.argsort(-counts[kept_ids], kind="stable")
+    kept_ids = kept_ids[order]
+    popularity = counts[kept_ids].astype(np.float64)
+
+    remap = np.full(len(counts), -1, dtype=np.int64)
+    remap[kept_ids] = np.arange(len(kept_ids), dtype=np.int64)
+    rows = remap[f_idx]
+    known = rows >= 0
+    users_raw, rows, ratings = users_raw[known], rows[known], ratings[known]
+
+    _, u_idx = np.unique(users_raw, return_inverse=True)
+    n_users = int(u_idx.max()) + 1
+    rng = np.random.default_rng(seed)
+    n_test = max(1, int(n_users * holdout_frac))
+    test_mask = np.isin(u_idx, rng.permutation(n_users)[:n_test])
+
+    tr_u = u_idx[~test_mask]
+    _, tr_u_dense = np.unique(tr_u, return_inverse=True)
+    mat = sparse_svd.sparse_films_by_users(
+        rows[~test_mask],
+        tr_u_dense,
+        ratings[~test_mask],
+        (len(kept_ids), int(tr_u_dense.max()) + 1),
+    )
+    emb = sparse_svd.embed_films_sparse(mat, dim, seed=seed)
+    res = evaluate(
+        emb,
+        u_idx[test_mask],
+        rows[test_mask],
+        ratings[test_mask],
+        k=k,
+        sample=sample,
+        seed=0,
+        popularity=popularity,
+    )
+    res["train_users"] = n_users - n_test
+    res["test_users"] = n_test
+    res["films"] = len(kept_ids)
+    return res
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--raw", type=Path, required=True, help="ratings parquet")
-    parser.add_argument("--artifact", type=Path, required=True)
+    parser.add_argument("--artifact", type=Path, help="existing artifact (omit with --holdout)")
+    parser.add_argument(
+        "--holdout", action="store_true", help="train on 80/20 split and score held-out users"
+    )
+    parser.add_argument("--dim", type=int, default=64)
     parser.add_argument("--k", type=int, default=50)
     parser.add_argument("--users", type=int, default=500)
     parser.add_argument("--json", action="store_true", help="print the metrics as JSON")
     args = parser.parse_args()
 
-    artifact = Artifact(args.artifact.expanduser())
-    result = evaluate(
-        artifact.matrix,
-        *load_ratings(args.raw.expanduser(), artifact),
-        k=args.k,
-        sample=args.users,
-    )
+    if args.holdout:
+        result = evaluate_holdout(args.raw.expanduser(), dim=args.dim, k=args.k, sample=args.users)
+    else:
+        if args.artifact is None:
+            parser.error("--artifact is required unless --holdout is set")
+        artifact = Artifact(args.artifact.expanduser())
+        result = evaluate(
+            artifact.matrix,
+            *load_ratings(args.raw.expanduser(), artifact),
+            k=args.k,
+            sample=args.users,
+        )
     if args.json:
         print(json.dumps(result, indent=2))
         return

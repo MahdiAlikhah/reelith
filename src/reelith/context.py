@@ -73,6 +73,7 @@ def build_context(
     except Exception as e:
         raise StartupError(f"cannot open the state database at {state_db}: {e}") from e
 
+    state.rebind_film_ids(artifact)
     policy = Policy(artifact.dim, state)
     # TMDB is optional: only build a client when the user supplied a key, so a
     # run without one cannot reach api.themoviedb.org at all. The live film-page

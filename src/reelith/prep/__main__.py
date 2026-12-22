@@ -60,6 +60,39 @@ def cmd_fetch_letterboxd(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fetch_v2(args: argparse.Namespace) -> int:
+    from reelith.prep.v2 import fetch_v2
+
+    path = fetch_v2(dest=args.raw, dataset=args.dataset)
+    print(f"v2 parquets ready in {path}")
+    return 0
+
+
+def cmd_inspect_v2(args: argparse.Namespace) -> int:
+    import json
+
+    from reelith.prep.v2 import inspect_v2
+
+    print(json.dumps(inspect_v2(args.raw), indent=2))
+    return 0
+
+
+def cmd_v2(args: argparse.Namespace) -> int:
+    from reelith.prep.v2 import build_v2
+
+    meta = build_v2(
+        args.raw,
+        Path(args.outdir),
+        dim=args.dim,
+        min_ratings=args.min_ratings,
+        sample_users=args.sample_users,
+        max_ratings=args.max_ratings,
+        seed=args.seed,
+    )
+    print(f"wrote artifacts -> {args.outdir}  ({meta})")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m reelith.prep")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -93,6 +126,25 @@ def main(argv: list[str] | None = None) -> int:
     lb.add_argument("--max-films", type=int, default=None)
     lb.add_argument("--seed", type=int, default=42)
     lb.set_defaults(func=cmd_letterboxd)
+
+    fv2 = sub.add_parser("fetch-v2", help="download the 145M v2 ratings and films parquets")
+    fv2.add_argument("--dataset", default="titouann/letterboxd-140M-movies-ratings-2026")
+    fv2.add_argument("--raw", default="data/raw/lb145m")
+    fv2.set_defaults(func=cmd_fetch_v2)
+
+    iv2 = sub.add_parser("inspect-v2", help="validate and summarize the v2 parquet files")
+    iv2.add_argument("--raw", default="data/raw/lb145m")
+    iv2.set_defaults(func=cmd_inspect_v2)
+
+    v2 = sub.add_parser("v2", help="build a data-v2 artifact from the 145M dataset")
+    v2.add_argument("--raw", default="data/raw/lb145m")
+    v2.add_argument("--outdir", required=True)
+    v2.add_argument("--dim", type=int, default=64)
+    v2.add_argument("--min-ratings", type=int, default=3)
+    v2.add_argument("--sample-users", type=int, default=None)
+    v2.add_argument("--max-ratings", type=int, default=None)
+    v2.add_argument("--seed", type=int, default=42)
+    v2.set_defaults(func=cmd_v2)
 
     args = p.parse_args(argv)
     return args.func(args)
