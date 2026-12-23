@@ -107,23 +107,45 @@ def load_ratings(raw: Path, artifact: Artifact):
     """(users, rows, ratings) for every rating of a film the index carries.
 
     Accepts both dataset layouts: v1 uses (`user`, `title`, `rating`) where
-    `title` is the slug; v2 uses (`user_id`, `film_slug`, `rating`).
+    `title` is the slug; v2 uses (`user_id`, `film_slug`, `rating`). Streams by
+    row group so 145M-row string columns never hit Arrow's 2 GB chunk limit.
     """
     schema = set(pq.read_schema(raw).names)
     if {"user_id", "film_slug"} <= schema:
         user_col, slug_col = "user_id", "film_slug"
     else:
         user_col, slug_col = "user", "title"
-    table = pq.read_table(raw, columns=[user_col, slug_col, "rating"]).combine_chunks()
-    slugs = table[slug_col].chunk(0).dictionary_encode()
-    lookup = np.array(
-        [f.row if (f := artifact.by_slug(s)) else -1 for s in slugs.dictionary.to_pylist()]
-    )
-    rows = lookup[slugs.indices.to_numpy()]
-    known = rows >= 0
-    users = table[user_col].to_numpy()[known]
-    ratings = table["rating"].to_numpy()[known]
-    return users, rows[known], ratings
+    pf = pq.ParquetFile(raw)
+    u_parts, r_parts, v_parts = [], [], []
+    for rg in range(pf.num_row_groups):
+        batch = pf.read_row_group(rg, columns=[user_col, slug_col, "rating"])
+        slug_rows = []
+        for chunk in batch[slug_col].chunks:
+            enc = chunk.dictionary_encode()
+            lut = np.array(
+                [f.row if (f := artifact.by_slug(s)) else -1 for s in enc.dictionary.to_pylist()],
+                dtype=np.int32,
+            )
+            slug_rows.append(lut[enc.indices.to_numpy(zero_copy_only=False)])
+        b_rows = np.concatenate(slug_rows) if len(slug_rows) > 1 else slug_rows[0]
+        known = b_rows >= 0
+        if not known.any():
+            continue
+        r_parts.append(b_rows[known])
+        u_parts.append(batch[user_col].combine_chunks().to_numpy(zero_copy_only=False)[known])
+        v_parts.append(
+            batch["rating"]
+            .combine_chunks()
+            .to_numpy(zero_copy_only=False)[known]
+            .astype(np.float32, copy=False)
+        )
+    if not r_parts:
+        return (
+            np.array([], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float32),
+        )
+    return np.concatenate(u_parts), np.concatenate(r_parts), np.concatenate(v_parts)
 
 
 def evaluate_holdout(
@@ -144,27 +166,50 @@ def evaluate_holdout(
         user_col, film_col = "user_id", "film_slug"
     else:
         user_col, film_col = "user", "movie_id"
-    table = pq.read_table(raw, columns=[user_col, film_col, "rating"]).combine_chunks()
 
-    users_raw = table[user_col].to_numpy()
-    films_enc = table[film_col].chunk(0).dictionary_encode()
-    f_idx = films_enc.indices.to_numpy()
-    ratings = table["rating"].to_numpy().astype(np.float32)
+    pf = pq.ParquetFile(raw)
+    film_map: dict[object, int] = {}
+    u_parts, f_parts, v_parts = [], [], []
+    for rg in range(pf.num_row_groups):
+        batch = pf.read_row_group(rg, columns=[user_col, film_col, "rating"])
+        fc = []
+        for chunk in batch[film_col].chunks:
+            enc = chunk.dictionary_encode()
+            lut = np.array(
+                [film_map.setdefault(x, len(film_map)) for x in enc.dictionary.to_pylist()],
+                dtype=np.int32,
+            )
+            fc.append(lut[enc.indices.to_numpy(zero_copy_only=False)])
+        f_parts.append(np.concatenate(fc) if len(fc) > 1 else fc[0])
+        u_parts.append(batch[user_col].combine_chunks().to_numpy(zero_copy_only=False))
+        v_parts.append(
+            batch["rating"]
+            .combine_chunks()
+            .to_numpy(zero_copy_only=False)
+            .astype(np.float32, copy=False)
+        )
+    users_raw = np.concatenate(u_parts)
+    f_idx = np.concatenate(f_parts)
+    ratings = np.concatenate(v_parts)
+    del u_parts, f_parts, v_parts
 
-    counts = np.bincount(f_idx, minlength=len(films_enc.dictionary))
+    counts = np.bincount(f_idx, minlength=len(film_map))
     keep = counts >= min_ratings
     kept_ids = np.flatnonzero(keep)
     order = np.argsort(-counts[kept_ids], kind="stable")
     kept_ids = kept_ids[order]
     popularity = counts[kept_ids].astype(np.float64)
 
-    remap = np.full(len(counts), -1, dtype=np.int64)
-    remap[kept_ids] = np.arange(len(kept_ids), dtype=np.int64)
+    remap = np.full(len(counts), -1, dtype=np.int32)
+    remap[kept_ids] = np.arange(len(kept_ids), dtype=np.int32)
     rows = remap[f_idx]
+    del f_idx
     known = rows >= 0
     users_raw, rows, ratings = users_raw[known], rows[known], ratings[known]
 
     _, u_idx = np.unique(users_raw, return_inverse=True)
+    del users_raw
+    u_idx = u_idx.astype(np.int32, copy=False)
     n_users = int(u_idx.max()) + 1
     rng = np.random.default_rng(seed)
     n_test = max(1, int(n_users * holdout_frac))
@@ -174,7 +219,7 @@ def evaluate_holdout(
     _, tr_u_dense = np.unique(tr_u, return_inverse=True)
     mat = sparse_svd.sparse_films_by_users(
         rows[~test_mask],
-        tr_u_dense,
+        tr_u_dense.astype(np.int32, copy=False),
         ratings[~test_mask],
         (len(kept_ids), int(tr_u_dense.max()) + 1),
     )

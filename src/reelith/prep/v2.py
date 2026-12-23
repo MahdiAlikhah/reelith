@@ -59,7 +59,13 @@ def _as_list(value) -> list[str]:
     if isinstance(value, str):
         sep = "|" if "|" in value else ","
         return [part.strip() for part in value.split(sep) if part.strip()]
-    return [str(v).strip() for v in value if v is not None and str(v).strip()]
+    out: list[str] = []
+    for v in value:
+        if isinstance(v, dict):
+            v = v.get("name")
+        if v is not None and str(v).strip():
+            out.append(str(v).strip())
+    return out
 
 
 def _as_int(value) -> int | None:
@@ -248,25 +254,73 @@ def build_v2(
     slug_col = _pick_col(r_schema, ("film_slug", "slug", "title"), ratings_path.name)
     rating_col = _pick_col(r_schema, ("rating",), ratings_path.name)
 
-    table = pq.read_table(ratings_path, columns=[user_col, slug_col, rating_col])
-    if max_ratings is not None:
-        table = table.slice(0, max_ratings)
-    table = table.combine_chunks()
+    # Stream one row group at a time: 145M strings exceed Arrow's 2 GB single-chunk
+    # offset limit, and converting slugs -> int32 per batch keeps peak RAM low.
+    pf = pq.ParquetFile(ratings_path)
+    row_parts: list[np.ndarray] = []
+    user_parts: list[np.ndarray] = []
+    val_parts: list[np.ndarray] = []
+    user_str_map: dict[str, int] = {}
+    seen = 0
+    for rg in range(pf.num_row_groups):
+        if max_ratings is not None and seen >= max_ratings:
+            break
+        batch = pf.read_row_group(rg, columns=[user_col, slug_col, rating_col])
+        if max_ratings is not None and seen + len(batch) > max_ratings:
+            batch = batch.slice(0, max_ratings - seen)
+        seen += len(batch)
 
-    slugs_enc = table[slug_col].chunk(0).dictionary_encode()
-    dict_slugs = slugs_enc.dictionary.to_pylist()
-    lookup = np.array(
-        [slug_to_row.get(str(s).strip().lower(), -1) if s else -1 for s in dict_slugs],
-        dtype=np.int64,
-    )
-    rows = lookup[slugs_enc.indices.to_numpy()]
-    known = rows >= 0
-    rows = rows[known]
+        slug_chunks = []
+        for chunk in batch[slug_col].chunks:
+            enc = chunk.dictionary_encode()
+            lut = np.array(
+                [
+                    slug_to_row.get(str(s).strip().lower(), -1) if s else -1
+                    for s in enc.dictionary.to_pylist()
+                ],
+                dtype=np.int32,
+            )
+            slug_chunks.append(lut[enc.indices.to_numpy(zero_copy_only=False)])
+        b_rows = np.concatenate(slug_chunks) if len(slug_chunks) > 1 else slug_chunks[0]
+        known = b_rows >= 0
+        if not known.any():
+            continue
 
-    users_enc = table[user_col].chunk(0).dictionary_encode()
-    u_idx = users_enc.indices.to_numpy()[known].astype(np.int64, copy=False)
-    vals = table[rating_col].to_numpy()[known].astype(np.float32, copy=False)
-    del table, slugs_enc, users_enc
+        u_col = batch[user_col]
+        if u_col.type.equals(batch[rating_col].type) or str(u_col.type).startswith(("int", "uint")):
+            b_users = u_col.combine_chunks().to_numpy(zero_copy_only=False)[known].astype(
+                np.int64, copy=False
+            )
+        else:
+            u_chunks = []
+            for chunk in u_col.chunks:
+                enc = chunk.dictionary_encode()
+                u_lut = np.array(
+                    [
+                        user_str_map.setdefault(str(u), len(user_str_map))
+                        for u in enc.dictionary.to_pylist()
+                    ],
+                    dtype=np.int64,
+                )
+                u_chunks.append(u_lut[enc.indices.to_numpy(zero_copy_only=False)])
+            b_users = (np.concatenate(u_chunks) if len(u_chunks) > 1 else u_chunks[0])[known]
+
+        b_vals = (
+            batch[rating_col]
+            .combine_chunks()
+            .to_numpy(zero_copy_only=False)[known]
+            .astype(np.float32, copy=False)
+        )
+        row_parts.append(b_rows[known])
+        user_parts.append(b_users)
+        val_parts.append(b_vals)
+
+    if not row_parts:
+        raise SchemaError("no ratings matched films.parquet")
+    rows = np.concatenate(row_parts)
+    u_idx = np.concatenate(user_parts)
+    vals = np.concatenate(val_parts)
+    del row_parts, user_parts, val_parts
 
     if sample_users is not None:
         uniq_u = np.unique(u_idx)
@@ -276,6 +330,8 @@ def build_v2(
             rows, u_idx, vals = rows[keep_u], u_idx[keep_u], vals[keep_u]
 
     _, u_dense = np.unique(u_idx, return_inverse=True)
+    del u_idx
+    u_dense = u_dense.astype(np.int32, copy=False)
     n_films = len(films)
     n_users = int(u_dense.max()) + 1 if len(u_dense) else 0
     if n_users == 0:
@@ -290,8 +346,8 @@ def build_v2(
     if len(active) < 2:
         raise SchemaError(f"fewer than 2 films have >= {min_ratings} ratings")
 
-    active_map = np.full(n_films, -1, dtype=np.int64)
-    active_map[active] = np.arange(len(active), dtype=np.int64)
+    active_map = np.full(n_films, -1, dtype=np.int32)
+    active_map[active] = np.arange(len(active), dtype=np.int32)
     a_rows = active_map[rows]
     in_active = a_rows >= 0
     mat = sparse_svd.sparse_films_by_users(
@@ -300,6 +356,7 @@ def build_v2(
         vals[in_active],
         (len(active), n_users),
     )
+    del rows, u_dense, vals, a_rows, in_active
     if verbose:
         print(
             f"frame {len(active):,} active / {n_films:,} total films x {n_users:,} users, "

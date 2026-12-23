@@ -120,18 +120,32 @@ python -m reelith.prep.evaluate --raw data/raw/lb10m/train.parquet --holdout --j
 
 ### Factorization sweep (held-out, dim=64)
 
-| Variant | `recall@50` | `popularity_recall` | `coverage` | `head_share` |
-|---|---|---|---|---|
-| user-center, `s^1.0` (v2) | 0.1751 | 0.1371 | 0.0171 | 0.7955 |
-| **user-center, `s^0.5` (shipped)** | **0.1937** | **0.1371** | **0.0270** | **0.6379** |
-| user-center, `s^0.6` | 0.1943 | 0.1371 | 0.0236 | 0.6940 |
-| user-center, `s^0.4` | 0.1904 | 0.1371 | 0.0310 | 0.5746 |
-| user-center, `s^0.5`, IDF `0.25` | 0.1835 | 0.1371 | 0.0188 | 0.8033 |
-| double-center (user + item), `s^0.5` | 0.1626 | 0.1371 | 0.0247 | 0.5920 |
+On 10M (5,216 train → 1,303 test users) and 145M (20k train → 5k test users):
 
-Switching `u * s` to `u * sqrt(s)` in `prep/sparse_svd.py` raises held-out recall
-by +10.6% (+41% over popularity), lifts coverage by +58%, and drops head share
-by 16 points. Double-centering and IDF weighting were rejected by the data.
+| Dataset / Variant | `recall@50` | `popularity_recall` | `coverage` | `head_share` |
+|---|---|---|---|---|
+| 10M: user-center, `s^1.0` (v2) | 0.1751 | 0.1370 | 0.0171 | 0.7955 |
+| 10M: user-center, `s^0.5` | 0.1937 | 0.1370 | 0.0270 | 0.6379 |
+| **10M: `1 + r/5`, `s^0.5` (shipped)** | **0.2209** | **0.1370** | **0.0292** | **0.7680** |
+| 145M full: user-center, `s^0.5` | 0.1005 | 0.1439 | 0.0347 | 0.4000 |
+| **145M full (`data-v2`): `1 + r/5`, `s^0.5` (shipped)** | **0.1785** | **0.1439** | **0.0364** | **0.6668** |
+
+Per-user zero-mean centering erased the implicit "chose to watch" signal on
+263k users (`0.1005`, losing to popularity `0.1439`). Weighting observed ratings
+as `1 + r/5` (1.1..2.0, unobserved strictly `0`) with `u * sqrt(s)` jumped 145M
+held-out recall by +77.6% (beating popularity by +24%, at **25.9×** popularity
+coverage `0.0014`) and jumped 10M held-out recall to `0.2209` (+61% over
+popularity). Double-centering, IDF weighting, and user-L2 normalization all lost
+on held-out recall and were rejected.
+
+### `data-v2` live probes (159,093 films, 145.4M ratings, 68s build)
+
+| Anchors / Filter | Top results |
+|---|---|
+| *Before Sunrise*, *Before Sunset*, *Before Midnight* | About Time (2013), Blue Valentine (2010), Eternal Sunshine of the Spotless Mind (2004), Aftersun (2022), Closer (2004) |
+| *Spirited Away*, *My Neighbor Totoro*, *Princess Mononoke* | Ponyo (2008), Whisper of the Heart (1995), When Marnie Was There (2014), Tales from Earthsea (2006), Hunter x Hunter: Phantom Rouge (2013) |
+| *Fight Club*, *Se7en*, *Nightcrawler* | Inception (2010), Zodiac (2007), The Prestige (2006), Gone Girl (2014), The Usual Suspects (1995) |
+| *Ex Machina*, *Blade Runner 2049* (`genre="Sci-Fi"`, `<= 110m`) | 10 Cloverfield Lane (2016, 104m), Under the Skin (2013, 108m), A Quiet Place (2018, 91m), The Thing (1982, 109m), 2036: Nexus Dawn (2017, 7m) |
 
 ### History `S₀` weighting (held-out, on `s^0.5`)
 
@@ -149,8 +163,8 @@ popularity floor (`0.1421` vs `0.1371`). Asymmetric signed weights lift held-out
 Also tested and skipped: softmax mood-local attention over history vs global `S₀`
 on single-anchor held-out recall (`0.0642–0.0707` vs `0.0740` for global `S₀`).
 
-## Gate for data-v2
+## Gate for future index builds
 
-A v2 build must beat `recall 0.1937` (held-out) **and** `popularity_recall`, with
-`coverage` above `0.0270`. If it does not, it is not an improvement and should
+Any future build must beat `data-v2` on held-out 145M evaluation (`recall ≥ 0.1785`
+and `coverage ≥ 0.0364`, beating `popularity_recall`). If it does not, it should
 not be published.

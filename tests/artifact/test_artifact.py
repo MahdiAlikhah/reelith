@@ -93,6 +93,7 @@ def test_metadata_filters(toy):
     assert len(rows) > 0
     assert all(toy.films[r].year >= 2000 for r in rows)
     assert len(toy.rows_matching(runtime_max=1)) == 0
+    assert len(toy.rows_matching(genre="sci-fi")) > 0
 
 
 def test_rejects_bad_magic(tmp_dir):

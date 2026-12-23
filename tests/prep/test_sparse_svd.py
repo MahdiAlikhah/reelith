@@ -59,12 +59,8 @@ def test_deterministic_under_seed():
     assert np.allclose(a, b)
 
 
-def test_unobserved_entries_are_not_centered():
-    """The bug this replaces: subtracting a mean over zeros inverts the ranking.
-
-    A film nobody rated highly must not look identical to one everybody rated
-    highly, which is what dense row-centering over zeros produces.
-    """
+def test_unobserved_entries_stay_zero():
+    """Observed ratings get implicit+explicit weight 1+r/5; unobserved stays 0."""
     # Film 0: rated 5.0 by user 0. Film 1: rated 1.0 by user 0. Film 2: never rated.
     rows = np.array([0, 1])
     cols = np.array([0, 0])
@@ -72,11 +68,9 @@ def test_unobserved_entries_are_not_centered():
     mat = sparse_svd.sparse_films_by_users(rows, cols, vals, (3, 3))
 
     assert mat.nnz == 2, "sparse matrix must not densify"
-    centered = sparse_svd._center_per_user(mat)
-    # User 0 rated 5.0 and 1.0, so their mean is 3.0: the two observed entries
-    # become +2 and -2, and no value is invented for the film nobody rated.
-    assert np.allclose(sorted(centered.data), [-2.0, 2.0]), centered.data
-    assert np.all(centered.getrow(2).data == 0)
+    weighted = sparse_svd._weight_observed(mat)
+    assert np.allclose(sorted(weighted.data), [1.2, 2.0]), weighted.data
+    assert np.all(weighted.getrow(2).data == 0)
 
 
 def test_rejects_impossible_dim():

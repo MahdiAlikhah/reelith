@@ -21,9 +21,14 @@ def _write_v2_raw(raw_dir: Path, n_films: int = 24, n_users: int = 20) -> Path:
         "year": [1990 + i for i in range(n_films)],
         "runtime_minutes": [90 + i for i in range(n_films)],
         "directors": [
-            ["Director A", "Director B"] if i % 2 == 0 else ["Director C"] for i in range(n_films)
+            [{"name": "Director A", "slug": "dir-a"}, {"name": "Director B", "slug": "dir-b"}]
+            if i % 2 == 0
+            else [{"name": "Director C", "slug": "dir-c"}]
+            for i in range(n_films)
         ],
-        "actors": [[f"Actor {j}" for j in range(8)] for _ in range(n_films)],
+        "actors": [
+            [{"name": f"Actor {j}", "slug": f"a-{j}"} for j in range(8)] for _ in range(n_films)
+        ],
         "genres": [
             ["Drama", "Thriller"] if i < n_films // 2 else ["Sci-Fi"] for i in range(n_films)
         ],

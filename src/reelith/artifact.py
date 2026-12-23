@@ -23,6 +23,7 @@ HEADER = struct.Struct("<4sIII")  # magic, version, n_rows, dim
 # ponytail: a slug suffix past this is part of the title ("Blade Runner 2049"), not a
 # release year. Goes away once the index carries real years.
 LAST_RELEASE_YEAR = 2030
+GENRE_ALIASES = {"sci-fi": "science fiction", "scifi": "science fiction", "sf": "science fiction"}
 
 
 class ArtifactError(RuntimeError):
@@ -285,11 +286,12 @@ class Artifact:
         """Rows passing the hard metadata filters the LLM supplies."""
         out = []
         d = director.casefold() if director else None
-        g = genre.casefold() if genre else None
+        g = genre.casefold().strip() if genre else None
+        g_terms = (g, GENRE_ALIASES[g]) if g in GENRE_ALIASES else ((g,) if g else ())
         for f in self.films:
             if d and (not f.director or d not in f.director.casefold()):
                 continue
-            if g and not any(g in fg.casefold() for fg in f.genres):
+            if g_terms and not any(t in fg.casefold() for fg in f.genres for t in g_terms):
                 continue
             if year_min is not None and (f.year is None or f.year < year_min):
                 continue

@@ -40,7 +40,7 @@ BUNDLE_FILES = ("embeddings.bin", "films.sidecar.parquet", "meta.json")
 #: Where the prebuilt index lives. Tagged `data-vN` independently of code
 #: releases, so a code-only release never breaks this URL for existing installs.
 #: Override with REELITH_BUNDLE_URL to point at a mirror or another tag.
-BUNDLE_URL = "https://github.com/MahdiAlikhah/reelith/releases/download/data-v1"
+BUNDLE_URL = "https://github.com/MahdiAlikhah/reelith/releases/download/data-v2"
 
 
 def default_log(message: str) -> None:
