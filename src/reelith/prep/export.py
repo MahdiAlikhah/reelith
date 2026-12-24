@@ -24,6 +24,7 @@ SIDECAR_COLUMNS = (
     "imdb_id",
     "rating_count",
     "cast",
+    "tmdb_id",
 )
 
 
@@ -71,6 +72,7 @@ def write_artifact(
             "imdb_id": pa.array([f.get("imdb_id") for f in films], type=pa.string()),
             "rating_count": pa.array([f.get("rating_count") for f in films], type=pa.int64()),
             "cast": pa.array([list(f.get("cast") or ()) for f in films], type=str_list),
+            "tmdb_id": pa.array([f.get("tmdb_id") for f in films], type=pa.int64()),
         }
     )
     pq.write_table(table, out / "films.sidecar.parquet")

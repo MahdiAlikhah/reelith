@@ -21,7 +21,8 @@ from mcp.types import ToolAnnotations
 
 from reelith import __version__
 from reelith.context import Context, StartupError, build_context
-from reelith.ingest import archive as archive_mod
+from reelith.foldin import fold_in_bundle, in_artifact
+from reelith.ingest import exports as exports_mod
 from reelith.ingest import rss as rss_mod
 from reelith.ingest import scraper as scraper_mod
 from reelith.oov import MissingAnchorError
@@ -32,6 +33,7 @@ from reelith.state import FeedbackEvent
 DEFAULT_K = 10
 REGION_SIZE = 50  # the sampler draws from the top-N by score
 MAX_MISSING_REPORTED = 10
+LIVE_DISCOVER_BUDGET = 12
 HEART = "\u2665"
 
 
@@ -49,6 +51,7 @@ class IngestResult(TypedDict):
     truncated: bool
     unresolved: list[UnresolvedFilm]
     policy_initialized: bool
+    watchlist_count: int
 
 
 class MissingAnchor(TypedDict):
@@ -62,6 +65,15 @@ class Attribution(TypedDict):
     similarity: float
 
 
+class WatchProviders(TypedDict):
+    region: str
+    flatrate: list[str]
+    free: list[str]
+    rent: list[str]
+    buy: list[str]
+    link: str | None
+
+
 class Recommendation(TypedDict):
     film_id: int
     slug: str
@@ -73,12 +85,31 @@ class Recommendation(TypedDict):
     runtime_minutes: int | None
     imdb_id: str | None
     imdb_url: str | None
+    tmdb_id: int | None
     because: Attribution | None
     because_history: Attribution | None
+    watch_providers: WatchProviders | None
+
+
+class LiveRecommendation(TypedDict):
+    slug: str
+    title: str
+    year: int | None
+    score: float
+    director: str | None
+    genres: list[str]
+    runtime_minutes: int | None
+    imdb_id: str | None
+    imdb_url: str | None
+    tmdb_id: int | None
+    because: Attribution | None
+    because_history: Attribution | None
+    watch_providers: WatchProviders | None
 
 
 class QueryResult(TypedDict):
     results: list[Recommendation]
+    live_results: list[LiveRecommendation]
     missing_anchors: list[MissingAnchor]
     region_size: int
     mode: str
@@ -114,6 +145,7 @@ class IndexInfo(TypedDict):
     ratings: int | None
     source: str | None
     watched_in_history: int
+    watchlist_count: int
     filter_coverage: dict[str, int]
 
 
@@ -231,6 +263,7 @@ def _register_resources(server: MCPServer) -> None:
                 "cast": list(found.cast),
                 "imdb_id": found.imdb_id,
                 "imdb_url": _imdb_url(found.imdb_id),
+                "tmdb_id": found.tmdb_id,
                 "rating_count": found.rating_count,
             },
             indent=2,
@@ -254,14 +287,16 @@ def _register_prompts(server: MCPServer) -> None:
 
     @server.prompt(
         name="onboard",
-        title="Load my Letterboxd history",
-        description="Set up the personal side: a username or an export zip.",
+        title="Load my film history",
+        description=(
+            "Set up the personal side: a Letterboxd username or Letterboxd/IMDb/Trakt export."
+        ),
     )
     def onboard() -> str:
         return (
-            "Set up reelith for my Letterboxd account. Ask me for my username or "
-            "the path to my export zip, then call ingest_letterboxd_data with "
-            "exactly one of them."
+            "Set up reelith for my film history. Ask me for my Letterboxd username or "
+            "the path to my export file (Letterboxd .zip, IMDb .csv, or Trakt .zip/.json/.csv), "
+            "then call ingest_letterboxd_data with exactly one of them."
         )
 
 
@@ -277,10 +312,11 @@ def _register(server: MCPServer) -> None:
         local_zip_path: str | None = None,
         max_pages: int = 100,
     ) -> IngestResult:
-        """Load the user's film history from a public Letterboxd profile or export zip.
+        """Load the user's film history from a Letterboxd profile or a local export file.
 
-        Pass exactly one of `username` (public profile) or `local_zip_path`
-        (a `.zip` export). The zip is the fallback for private profiles.
+        Pass exactly one of `username` (public Letterboxd profile) or `local_zip_path`
+        (a local Letterboxd `.zip`, IMDb `.csv` ratings/watchlist, or Trakt
+        `.zip`/`.json`/`.csv` export — auto-detected).
 
         `truncated` is true when the profile pages could not be read and only the
         public RSS feed answered. That feed holds at most 100 entries, so the
@@ -295,7 +331,7 @@ def _register(server: MCPServer) -> None:
 
         if local_zip_path:
             result = await asyncio.to_thread(
-                archive_mod.ingest_from_zip,
+                exports_mod.ingest_from_path,
                 Path(local_zip_path),
                 state=ctx.state,
                 artifact=ctx.artifact,
@@ -326,6 +362,7 @@ def _register(server: MCPServer) -> None:
             "truncated": truncated,
             "unresolved": _unresolved_payload(ctx, result.unresolved),
             "policy_initialized": initialized,
+            "watchlist_count": len(ctx.state.watchlist_film_ids()),
         }
 
     @server.tool(
@@ -335,7 +372,7 @@ def _register(server: MCPServer) -> None:
         ),
     )
     async def query_embedding_space(
-        positive_anchor_movies: list[str],
+        positive_anchor_movies: list[str] | None = None,
         negative_anchor_movies: list[str] | None = None,
         k: int = DEFAULT_K,
         director: str | None = None,
@@ -344,6 +381,10 @@ def _register(server: MCPServer) -> None:
         year_max: int | None = None,
         runtime_max_minutes: int | None = None,
         include_watched: bool = False,
+        watchlist_only: bool = False,
+        watch_region: str | None = None,
+        streaming_provider: str | None = None,
+        live_discover: bool = False,
         seed: int | None = None,
     ) -> QueryResult:
         """Recommend films near the given anchors.
@@ -351,28 +392,52 @@ def _register(server: MCPServer) -> None:
         Anchors are film titles you name yourself from the user's mood — never
         mood words. `missing_anchors` lists titles outside the local index.
 
+        Set `watchlist_only=True` to pick strictly from the user's ingested
+        watchlist (anchors may be omitted to rank by taste `s_t`).
+
+        Optional live TMDB enrichments (require `TMDB_API_KEY`; no-op offline):
+        - `watch_region` (e.g. `"US"`, `"GB"`): attach streaming/rent/buy availability.
+        - `streaming_provider` (e.g. `"Netflix"`, `"MUBI"`): filter to subscription/free
+          availability in `watch_region` (defaults to `"US"`).
+        - `live_discover=True`: fold in and score brand-new/unindexed TMDB `/discover`
+          releases in `live_results` (separate from indexed `results`).
+
         `director`, `genre`, and `runtime_max_minutes` need metadata the index
         may not carry; `filter_note` explains a filter that matched nothing.
         """
         ctx = _ctx()
-        if not positive_anchor_movies:
+        positives = positive_anchor_movies or []
+        negatives = negative_anchor_movies or []
+        if not positives and not watchlist_only:
             raise ToolError("positive_anchor_movies must contain at least one title")
         if k <= 0:
             raise ToolError(f"k must be positive, got {k}")
         if year_min is not None and year_max is not None and year_min > year_max:
             raise ToolError(f"year_min {year_min} is after year_max {year_max}")
 
+        region = (
+            watch_region.strip().upper()
+            if watch_region and watch_region.strip()
+            else ("US" if streaming_provider else None)
+        )
+        provider_needle = (
+            streaming_provider.strip().casefold()
+            if streaming_provider and streaming_provider.strip()
+            else None
+        )
+
         pos_rows, pos_vecs, missing, pos_anchors = await asyncio.to_thread(
-            _resolve_titles, ctx, positive_anchor_movies
+            _resolve_titles, ctx, positives
         )
         neg_rows, neg_vecs, missing_neg, _ = await asyncio.to_thread(
-            _resolve_titles, ctx, negative_anchor_movies or []
+            _resolve_titles, ctx, negatives
         )
         missing.extend(missing_neg)
 
-        if not pos_rows and not neg_rows and not pos_vecs and not neg_vecs:
+        if (positives or negatives) and not (pos_rows or neg_rows or pos_vecs or neg_vecs):
             return {
                 "results": [],
+                "live_results": [],
                 "missing_anchors": missing[:MAX_MISSING_REPORTED],
                 "region_size": 0,
                 "mode": "none",
@@ -382,22 +447,60 @@ def _register(server: MCPServer) -> None:
         query = ctx.policy.build_query(
             pos_rows, neg_rows, ctx.engine, pos_vecs=pos_vecs, neg_vecs=neg_vecs
         )
+        anchor_pool = _pack_candidates(pos_anchors)
+        history_pool = _pack_candidates(_liked_history_candidates(ctx))
+
+        notes: list[str] = []
+        live_results: list[LiveRecommendation] = []
+        if live_discover:
+            if ctx.tmdb is None or not ctx.tmdb.has_key:
+                notes.append("live_discover requires TMDB_API_KEY")
+            else:
+                live_results = await asyncio.to_thread(
+                    _live_discover,
+                    ctx,
+                    query,
+                    anchor_pool,
+                    history_pool,
+                    k=min(k, DEFAULT_K),
+                    director=director,
+                    genre=genre,
+                    year_min=year_min,
+                    year_max=year_max,
+                    runtime_max_minutes=runtime_max_minutes,
+                    region=region,
+                    provider_needle=provider_needle,
+                )
+
+        if provider_needle and (ctx.tmdb is None or not ctx.tmdb.has_key):
+            notes.append("streaming_provider filtering requires TMDB_API_KEY")
+            return {
+                "results": [],
+                "live_results": live_results,
+                "missing_anchors": missing[:MAX_MISSING_REPORTED],
+                "region_size": 0,
+                "mode": "filtered",
+                "filter_note": "; ".join(notes),
+            }
+        if region and not provider_needle and (ctx.tmdb is None or not ctx.tmdb.has_key):
+            notes.append("watch_providers requires TMDB_API_KEY")
 
         restrict = None
-        filter_note = ""
         if any(
             v is not None for v in (director, genre, year_min, year_max, runtime_max_minutes)
         ):
             # A filter over a field the artifact does not carry would silently
             # return nothing, which reads as "no such films exist". Say so.
-            filter_note = _filter_coverage_note(ctx, director, runtime_max_minutes, genre)
-            if filter_note:
+            cov_note = _filter_coverage_note(ctx, director, runtime_max_minutes, genre)
+            if cov_note:
+                notes.append(cov_note)
                 return {
                     "results": [],
+                    "live_results": live_results,
                     "missing_anchors": missing[:MAX_MISSING_REPORTED],
                     "region_size": 0,
                     "mode": "filtered",
-                    "filter_note": filter_note,
+                    "filter_note": "; ".join(notes),
                 }
             restrict = ctx.artifact.rows_matching(
                 director=director,
@@ -407,12 +510,44 @@ def _register(server: MCPServer) -> None:
                 runtime_max=runtime_max_minutes,
             ).tolist()
             if not restrict:
+                notes.append("no film in the index matches those filters")
                 return {
                     "results": [],
+                    "live_results": live_results,
                     "missing_anchors": missing[:MAX_MISSING_REPORTED],
                     "region_size": 0,
                     "mode": "filtered",
-                    "filter_note": "no film in the index matches those filters",
+                    "filter_note": "; ".join(notes),
+                }
+
+        if watchlist_only:
+            wl_ids = ctx.state.watchlist_film_ids()
+            if not wl_ids:
+                notes.append(
+                    "no watchlist loaded; ingest a Letterboxd, IMDb, or Trakt export "
+                    "(or public Letterboxd profile) with a watchlist first"
+                )
+                return {
+                    "results": [],
+                    "live_results": live_results,
+                    "missing_anchors": missing[:MAX_MISSING_REPORTED],
+                    "region_size": 0,
+                    "mode": "filtered",
+                    "filter_note": "; ".join(notes),
+                }
+            wl_rows = [f.row for f in ctx.artifact.films if f.film_id in wl_ids]
+            restrict = (
+                sorted(set(restrict) & set(wl_rows)) if restrict is not None else wl_rows
+            )
+            if not restrict:
+                notes.append("no film in your watchlist matches those filters")
+                return {
+                    "results": [],
+                    "live_results": live_results,
+                    "missing_anchors": missing[:MAX_MISSING_REPORTED],
+                    "region_size": 0,
+                    "mode": "filtered",
+                    "filter_note": "; ".join(notes),
                 }
 
         # Never recommend back the films the user just named.
@@ -427,33 +562,54 @@ def _register(server: MCPServer) -> None:
             len(pool - exclude) if pool is not None else len(ctx.artifact.films) - len(exclude)
         )
         if not available:
+            notes.append("every matching film is an anchor or already watched")
             return {
                 "results": [],
+                "live_results": live_results,
                 "missing_anchors": missing[:MAX_MISSING_REPORTED],
                 "region_size": 0,
                 "mode": "filtered",
-                "filter_note": "every matching film is an anchor or already watched",
+                "filter_note": "; ".join(notes),
             }
 
+        fetch_k = min(max(k * 4, 25), available) if provider_needle else k
+        effective_region = max(REGION_SIZE, fetch_k)
         result = await asyncio.to_thread(
             ctx.engine.query,
             list(query),
-            k,
+            fetch_k,
             sorted(exclude),
             restrict,
-            REGION_SIZE,
+            effective_region,
             ctx.policy.temperature(),
             "score",
             "sample",
             seed if seed is not None else secrets.randbits(64),
         )
 
-        anchor_pool = _pack_candidates(pos_anchors)
-        history_pool = _pack_candidates(_liked_history_candidates(ctx))
+        # The engine returns draw order (Hilbert sequence), which is what the
+        # sampler means; a reader expects best-first, so sort for presentation.
+        ranked = sorted(
+            zip(result.rows, result.scores, strict=True),
+            key=lambda pair: -pair[1],
+        )
+
+        providers_by_row: dict[int, WatchProviders | None] = {}
+        if region and ctx.tmdb is not None and ctx.tmdb.has_key:
+            ranked, providers_by_row = await asyncio.to_thread(
+                _attach_providers,
+                ctx,
+                ranked,
+                region,
+                provider_needle,
+                k,
+            )
+            if provider_needle and not ranked:
+                notes.append(
+                    f"no top recommendations are streaming on {streaming_provider} in {region}"
+                )
 
         return {
-            # The engine returns draw order (Hilbert sequence), which is what the
-            # sampler means; a reader expects best-first, so sort for presentation.
             "results": [
                 {
                     "film_id": (f := ctx.artifact.films[row]).film_id,
@@ -466,18 +622,18 @@ def _register(server: MCPServer) -> None:
                     "runtime_minutes": f.runtime_minutes,
                     "imdb_id": f.imdb_id,
                     "imdb_url": _imdb_url(f.imdb_id),
+                    "tmdb_id": f.tmdb_id,
                     "because": _best_match(ctx.artifact.matrix[row], anchor_pool),
                     "because_history": _best_match(ctx.artifact.matrix[row], history_pool),
+                    "watch_providers": providers_by_row.get(row),
                 }
-                for row, score in sorted(
-                    zip(result.rows, result.scores, strict=True),
-                    key=lambda pair: -pair[1],
-                )
+                for row, score in ranked
             ],
+            "live_results": live_results,
             "missing_anchors": missing[:MAX_MISSING_REPORTED],
-            "region_size": min(max(REGION_SIZE, k), available),
+            "region_size": min(effective_region, available),
             "mode": "sample",
-            "filter_note": filter_note,
+            "filter_note": "; ".join(notes),
         }
 
     @server.tool(
@@ -578,6 +734,7 @@ def _register(server: MCPServer) -> None:
             "ratings": meta.get("ratings"),
             "source": meta.get("source") or meta.get("dataset"),
             "watched_in_history": len(ctx.state.watched_film_ids()),
+            "watchlist_count": len(ctx.state.watchlist_film_ids()),
             "filter_coverage": {
                 "year": sum(1 for f in films if f.year is not None),
                 "runtime_minutes": sum(1 for f in films if f.runtime_minutes is not None),
@@ -585,6 +742,7 @@ def _register(server: MCPServer) -> None:
                 "genres": sum(1 for f in films if f.genres),
                 "cast": sum(1 for f in films if f.cast),
                 "imdb_id": sum(1 for f in films if f.imdb_id is not None),
+                "tmdb_id": sum(1 for f in films if f.tmdb_id is not None),
                 "total": len(films),
             },
         }
@@ -592,6 +750,133 @@ def _register(server: MCPServer) -> None:
 
 def _imdb_url(imdb_id: str | None) -> str | None:
     return f"https://www.imdb.com/title/{imdb_id}/" if imdb_id else None
+
+
+def _provider_matches(providers: dict | None, needle: str) -> bool:
+    if not providers:
+        return False
+    names = [*(providers.get("flatrate") or ()), *(providers.get("free") or ())]
+    return any(needle in name.casefold() for name in names)
+
+
+def _safe_providers(tmdb, tmdb_id: int | None, region: str) -> WatchProviders | None:
+    if tmdb is None or tmdb_id is None:
+        return None
+    try:
+        return tmdb.watch_providers(tmdb_id, region)
+    except Exception:
+        return None
+
+
+def _attach_providers(
+    ctx: Context,
+    ranked: list[tuple[int, float]],
+    region: str,
+    provider_needle: str | None,
+    limit: int,
+) -> tuple[list[tuple[int, float]], dict[int, WatchProviders | None]]:
+    kept: list[tuple[int, float]] = []
+    providers_by_row: dict[int, WatchProviders | None] = {}
+    for row, score in ranked:
+        film = ctx.artifact.films[row]
+        wp = _safe_providers(ctx.tmdb, film.tmdb_id, region)
+        if provider_needle is not None and not _provider_matches(wp, provider_needle):
+            continue
+        providers_by_row[row] = wp
+        kept.append((row, score))
+        if len(kept) >= limit:
+            break
+    return kept, providers_by_row
+
+
+def _live_discover(
+    ctx: Context,
+    query: np.ndarray,
+    anchor_pool,
+    history_pool,
+    *,
+    k: int,
+    director: str | None,
+    genre: str | None,
+    year_min: int | None,
+    year_max: int | None,
+    runtime_max_minutes: int | None,
+    region: str | None,
+    provider_needle: str | None,
+) -> list[LiveRecommendation]:
+    """Fold in unindexed TMDB `/discover` hits on the fly and rank against `query`."""
+    if ctx.tmdb is None or not ctx.tmdb.has_key:
+        return []
+    q = np.asarray(query, dtype=np.float32)
+    q_norm = float(np.linalg.norm(q))
+    if q_norm > 0:
+        q = q / q_norm
+
+    try:
+        candidates = ctx.tmdb.discover_movies(
+            release_date_gte=f"{year_min}-01-01" if year_min is not None else None,
+            release_date_lte=f"{year_max}-12-31" if year_max is not None else None,
+            genre=genre,
+            watch_region=region,
+            min_votes=25,
+            page=1,
+        )
+    except Exception:
+        return []
+
+    dir_needle = director.casefold() if director else None
+    scored: list[LiveRecommendation] = []
+    checked = 0
+    for item in candidates:
+        if checked >= LIVE_DISCOVER_BUDGET:
+            break
+        tid = item.get("id")
+        if tid is None:
+            continue
+        title = str(item.get("title") or "").strip()
+        rel = str(item.get("release_date") or "")
+        yr = int(rel[:4]) if len(rel) >= 4 and rel[:4].isdigit() else None
+        if in_artifact(ctx.artifact, tmdb_id=int(tid), title=title, year=yr):
+            continue
+        checked += 1
+        try:
+            bundle = ctx.tmdb.movie_bundle(int(tid))
+        except Exception:
+            continue
+        if not bundle:
+            continue
+        folded = fold_in_bundle(bundle, ctx.artifact)
+        if folded is None:
+            continue
+        film, vec = folded
+        if dir_needle and (not film["director"] or dir_needle not in film["director"].casefold()):
+            continue
+        if runtime_max_minutes is not None and (
+            film["runtime_minutes"] is None or film["runtime_minutes"] > runtime_max_minutes
+        ):
+            continue
+        wp = _safe_providers(ctx.tmdb, film["tmdb_id"], region) if region else None
+        if provider_needle is not None and not _provider_matches(wp, provider_needle):
+            continue
+        scored.append(
+            {
+                "slug": film["slug"],
+                "title": film["title"],
+                "year": film["year"],
+                "score": round(float(vec @ q), 4),
+                "director": film["director"],
+                "genres": list(film["genres"]),
+                "runtime_minutes": film["runtime_minutes"],
+                "imdb_id": film["imdb_id"],
+                "imdb_url": _imdb_url(film["imdb_id"]),
+                "tmdb_id": film["tmdb_id"],
+                "because": _best_match(vec, anchor_pool),
+                "because_history": _best_match(vec, history_pool),
+                "watch_providers": wp,
+            }
+        )
+    scored.sort(key=lambda r: -r["score"])
+    return scored[:k]
 
 
 def _filter_coverage_note(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import zipfile
 from pathlib import Path
 
@@ -171,8 +172,10 @@ def test_query_result_shape(client):
             "runtime_minutes",
             "imdb_id",
             "imdb_url",
+            "tmdb_id",
             "because",
             "because_history",
+            "watch_providers",
         }
         assert -1.0 <= r["score"] <= 1.0
         assert r["imdb_url"] == f"https://www.imdb.com/title/{r['imdb_id']}/"
@@ -180,6 +183,8 @@ def test_query_result_shape(client):
         assert r["because"]["film_id"] == 1000
         assert -1.0 <= r["because"]["similarity"] <= 1.0
         assert r["because_history"] is None
+        assert r["watch_providers"] is None
+    assert out["live_results"] == []
 
 
 def test_query_results_are_best_first(client):
@@ -608,6 +613,7 @@ def test_query_genre_filter_and_coverage(client):
     assert res["results"]
     assert all("sci-fi" in r["genres"] for r in res["results"])
     assert info["filter_coverage"]["imdb_id"] == 200
+    assert info["filter_coverage"]["tmdb_id"] == 200
     assert info["filter_coverage"]["cast"] == 200
 
 
@@ -700,3 +706,270 @@ def test_because_handles_synthetic_anchor_and_no_positive_anchor(client, monkeyp
     )
     assert neg_only["results"]
     assert all(r["because"] is None for r in neg_only["results"])
+
+
+def test_watchlist_only_triages_with_and_without_anchors(client):
+    wl_csv = (
+        "Date,Name,Year,Letterboxd URI\n"
+        "2025-01-01,Toy Film 003,1953,https://letterboxd.com/film/toy-film-003/\n"
+        "2025-01-02,Toy Film 004,1954,https://letterboxd.com/film/toy-film-004/\n"
+        "2025-01-03,Toy Film 050,2000,https://letterboxd.com/film/toy-film-050/\n"
+    )
+
+    async def go():
+        async with client as c:
+            empty = await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Toy Film 000"],
+                watchlist_only=True,
+                k=3,
+            )
+            z = client.tmp_dir / "wl.zip"
+            with zipfile.ZipFile(z, "w") as arc:
+                arc.writestr("diary.csv", DIARY.encode("utf-8-sig"))
+                arc.writestr("watchlist.csv", wl_csv.encode("utf-8-sig"))
+            ing = await call(c, "ingest_letterboxd_data", local_zip_path=str(z))
+            info = await call(c, "get_index_info")
+            mood = await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Toy Film 000"],
+                genre="sci-fi",
+                watchlist_only=True,
+                k=5,
+                seed=7,
+            )
+            taste_only = await call(
+                c,
+                "query_embedding_space",
+                watchlist_only=True,
+                k=5,
+                seed=7,
+            )
+            return empty, ing, info, mood, taste_only
+
+    empty, ing, info, mood, taste_only = run(go())
+    assert empty["results"] == [] and "no watchlist" in empty["filter_note"]
+    assert ing["watchlist_count"] == 3 and info["watchlist_count"] == 3
+    wl_slugs = {"toy-film-003", "toy-film-004", "toy-film-050"}
+    # Cluster 0 (rows 0..24) is sci-fi; row 50 (cluster 2) is romance -> filtered out by genre.
+    assert {r["slug"] for r in mood["results"]} == {"toy-film-003", "toy-film-004"}
+    assert set(r["slug"] for r in taste_only["results"]) <= wl_slugs
+    assert len(taste_only["results"]) == 3
+    assert all(r["because"] is None for r in taste_only["results"])
+
+
+def test_ingest_imdb_csv_and_trakt_zip_via_mcp_tool(client):
+    art = client.ctx.artifact
+    f0, f1, f2, f3 = art.films[0], art.films[1], art.films[2], art.films[3]
+    imdb_ratings = client.tmp_dir / "imdb_ratings.csv"
+    imdb_ratings.write_text(
+        "Const,Your Rating,Date Rated,Title,Title Type,Year\n"
+        f"{f0.imdb_id},10,2024-05-01,{f0.title},Movie,{f0.year}\n",
+        encoding="utf-8-sig",
+    )
+    trakt_zip = client.tmp_dir / "trakt.zip"
+    with zipfile.ZipFile(trakt_zip, "w") as arc:
+        arc.writestr(
+            "watched/history-1.json",
+            json.dumps(
+                [
+                    {
+                        "watched_at": "2024-06-01T20:00:00Z",
+                        "type": "movie",
+                        "movie": {"title": f1.title, "year": f1.year, "ids": {"tmdb": f1.tmdb_id}},
+                    }
+                ]
+            ),
+        )
+        arc.writestr(
+            "lists/watchlist.json",
+            json.dumps(
+                [
+                    {
+                        "listed_at": "2025-01-01T00:00:00Z",
+                        "type": "movie",
+                        "movie": {"title": f2.title, "year": f2.year, "ids": {"tmdb": f2.tmdb_id}},
+                    },
+                    {
+                        "listed_at": "2025-01-02T00:00:00Z",
+                        "type": "movie",
+                        "movie": {"title": f3.title, "year": f3.year, "ids": {"imdb": f3.imdb_id}},
+                    },
+                ]
+            ),
+        )
+
+    async def go():
+        async with client as c:
+            r_imdb = await call(c, "ingest_letterboxd_data", local_zip_path=str(imdb_ratings))
+            r_trakt = await call(c, "ingest_letterboxd_data", local_zip_path=str(trakt_zip))
+            wl = await call(c, "query_embedding_space", watchlist_only=True, k=5, seed=7)
+            return r_imdb, r_trakt, wl
+
+    r_imdb, r_trakt, wl = run(go())
+    assert r_imdb["source"] == "imdb" and r_imdb["new_events"] == 1
+    assert r_imdb["policy_initialized"] is True
+    assert r_trakt["source"] == "trakt" and r_trakt["new_events"] == 1
+    assert r_trakt["watchlist_count"] == 2
+    assert {r["film_id"] for r in wl["results"]} == {f2.film_id, f3.film_id}
+
+
+def test_query_watch_providers_and_streaming_filter(client):
+    from reelith.oov import TmdbClient
+
+    art = client.ctx.artifact
+    netflix_ids = {art.films[1].tmdb_id, art.films[2].tmdb_id}
+
+    class FakeTmdb(TmdbClient):
+        def __init__(self):
+            super().__init__(api_key="k")
+
+        def watch_providers(self, movie_id, region="US"):
+            if movie_id in netflix_ids:
+                return {
+                    "region": region.upper(),
+                    "flatrate": ["Netflix"],
+                    "free": [],
+                    "rent": ["Apple TV"],
+                    "buy": [],
+                    "link": f"https://example.test/{movie_id}",
+                }
+            return {
+                "region": region.upper(),
+                "flatrate": ["MUBI"],
+                "free": [],
+                "rent": [],
+                "buy": [],
+                "link": None,
+            }
+
+    async def go():
+        async with client as c:
+            no_key = await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Toy Film 000"],
+                streaming_provider="Netflix",
+                k=3,
+            )
+            client.ctx.tmdb = FakeTmdb()
+            enriched = await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Toy Film 000"],
+                watch_region="gb",
+                k=3,
+                seed=7,
+            )
+            filtered = await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Toy Film 000"],
+                watch_region="US",
+                streaming_provider="netflix",
+                k=5,
+                seed=7,
+            )
+            miss = await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Toy Film 000"],
+                streaming_provider="Criterion Channel",
+                k=3,
+                seed=7,
+            )
+            return no_key, enriched, filtered, miss
+
+    no_key, enriched, filtered, miss = run(go())
+    assert no_key["results"] == [] and "TMDB_API_KEY" in no_key["filter_note"]
+    assert all(r["watch_providers"]["region"] == "GB" for r in enriched["results"])
+    assert filtered["results"]
+    assert {r["tmdb_id"] for r in filtered["results"]} <= netflix_ids
+    assert all("Netflix" in r["watch_providers"]["flatrate"] for r in filtered["results"])
+    assert miss["results"] == [] and "Criterion Channel" in miss["filter_note"]
+
+
+def test_query_live_discover_folds_unindexed_films(client):
+    from reelith.oov import TmdbClient
+
+    art = client.ctx.artifact
+    c0_ids = [art.films[i].tmdb_id for i in range(4)]
+
+    class FakeDiscoverTmdb(TmdbClient):
+        def __init__(self):
+            super().__init__(api_key="k")
+
+        def discover_movies(self, **kwargs):
+            return [
+                {"id": 950001, "title": "Brand New 2026", "release_date": "2026-06-01"},
+                {
+                    "id": art.films[1].tmdb_id,
+                    "title": art.films[1].title,
+                    "release_date": "1951-01-01",
+                },
+            ]
+
+        def movie_bundle(self, movie_id):
+            if movie_id != 950001:
+                return None
+            return {
+                "id": 950001,
+                "title": "Brand New 2026",
+                "release_date": "2026-06-01",
+                "runtime": 105,
+                "imdb_id": "tt9500001",
+                "genres": [{"name": "Science Fiction"}],
+                "credits": {
+                    "crew": [{"job": "Director", "name": "New Auteur"}],
+                    "cast": [{"name": "Star One"}],
+                },
+                "recommendations": {
+                    "results": [{"id": c0_ids[0]}, {"id": c0_ids[1]}, {"id": c0_ids[2]}]
+                },
+                "similar": {"results": [{"id": c0_ids[3]}]},
+            }
+
+        def watch_providers(self, movie_id, region="US"):
+            return {
+                "region": region.upper(),
+                "flatrate": ["MUBI"],
+                "free": [],
+                "rent": [],
+                "buy": [],
+                "link": None,
+            }
+
+    async def go():
+        async with client as c:
+            no_key = await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Toy Film 000"],
+                live_discover=True,
+                k=3,
+            )
+            client.ctx.tmdb = FakeDiscoverTmdb()
+            # year_min=2026 matches 0 local toy films, yet live_discover still scores the 2026 hit!
+            live = await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=["Toy Film 000"],
+                year_min=2026,
+                watch_region="US",
+                live_discover=True,
+                k=3,
+            )
+            return no_key, live
+
+    no_key, live = run(go())
+    assert no_key["live_results"] == [] and "TMDB_API_KEY" in no_key["filter_note"]
+    assert live["results"] == []
+    assert len(live["live_results"]) == 1
+    hit = live["live_results"][0]
+    assert hit["title"] == "Brand New 2026"
+    assert hit["tmdb_id"] == 950001
+    assert hit["because"]["title"] == "Toy Film 000"
+    assert hit["watch_providers"]["flatrate"] == ["MUBI"]
+    assert "film_id" not in hit

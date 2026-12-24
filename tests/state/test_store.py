@@ -117,3 +117,26 @@ def test_rebind_film_ids_remaps_by_slug_and_is_idempotent(store):
     assert store.watched_film_ids() == {888, 999}
     # Second run is a no-op.
     assert store.rebind_film_ids(StubArt()) == (0, 1)
+
+
+def test_watchlist_replaces_and_rebinds_by_slug(store):
+    from reelith.state import WatchlistItem
+
+    store.replace_watchlist(
+        [
+            WatchlistItem(film_id=10, slug="film-a", title="Film A"),
+            WatchlistItem(film_id=20, slug="film-b", title="Film B"),
+        ]
+    )
+    assert store.watchlist_film_ids() == {10, 20}
+
+    # Replacing drops removed items cleanly.
+    store.replace_watchlist([WatchlistItem(film_id=10, slug="film-a", title="Film A")])
+    assert store.watchlist_film_ids() == {10}
+
+    class StubArt:
+        def by_slug(self, slug):
+            return type("F", (), {"film_id": 777})() if slug == "film-a" else None
+
+    store.rebind_film_ids(StubArt())
+    assert store.watchlist_film_ids() == {777}

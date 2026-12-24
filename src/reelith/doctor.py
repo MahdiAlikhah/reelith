@@ -42,17 +42,26 @@ def run(*, fetch: bool = False) -> int:
     # 2. Index present, and does it survive the size check?
     target = bootstrap.default_artifact_dir()
     print(f"\n  home: {bootstrap.home()}")
-    if fetch and not bootstrap.looks_valid(target) and not bootstrap.bootstrap_disabled():
-        try:
-            bootstrap.build_if_missing(target)
-        except RuntimeError as e:
-            _bad(str(e))
-            failures += 1
+    if fetch and not bootstrap.bootstrap_disabled():
+        if not bootstrap.looks_valid(target):
+            try:
+                bootstrap.build_if_missing(target)
+            except RuntimeError as e:
+                _bad(str(e))
+                failures += 1
+        if bootstrap.looks_valid(target):
+            bootstrap.refresh_delta(target, max_age_hours=0)
     if bootstrap.looks_valid(target):
         import json
 
         meta = json.loads((target / "meta.json").read_text(encoding="utf-8"))
-        _ok(f"index ready: {meta.get('films')} films x {meta.get('dim')} dims")
+        extra = ""
+        delta = target / bootstrap.DELTA_FILE
+        if delta.exists():
+            import pyarrow.parquet as pq
+
+            extra = f" (+{pq.read_metadata(delta).num_rows} folded-in delta films)"
+        _ok(f"index ready: {meta.get('films')} films x {meta.get('dim')} dims{extra}")
     elif bootstrap.is_complete(target):
         _warn("index present but looks truncated; it will be rebuilt")
         failures += 1

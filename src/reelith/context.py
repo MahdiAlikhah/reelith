@@ -29,6 +29,7 @@ class Context:
     state: StateStore
     policy: Policy
     resolver: Resolver
+    tmdb: TmdbClient | None = None
 
     def close(self) -> None:
         self.state.close()
@@ -46,6 +47,7 @@ def build_context(
             artifact_dir = bootstrap.build_if_missing()
         except RuntimeError as e:
             raise StartupError(str(e)) from e
+        bootstrap.refresh_delta(artifact_dir)
     explicit_db = state_db or os.environ.get("REELITH_STATE_DB")
     state_db = Path(explicit_db) if explicit_db else bootstrap.home() / DEFAULT_STATE_DB
 
@@ -60,7 +62,7 @@ def build_context(
 
     try:
         engine = _engine.Engine(
-            str(artifact_dir / "embeddings.bin"),
+            str(artifact.embeddings_path),
             artifact.rows,
             artifact.dim,
             [f.hilbert_rank for f in artifact.films],
@@ -86,4 +88,11 @@ def build_context(
         else None
     )
     resolver = Resolver(artifact, engine, tmdb, letterboxd=letterboxd)
-    return Context(artifact=artifact, engine=engine, state=state, policy=policy, resolver=resolver)
+    return Context(
+        artifact=artifact,
+        engine=engine,
+        state=state,
+        policy=policy,
+        resolver=resolver,
+        tmdb=tmdb,
+    )

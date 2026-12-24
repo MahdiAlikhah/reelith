@@ -65,6 +65,16 @@ CREATE TABLE IF NOT EXISTS ingest_run(
   finished_at TEXT,
   counts TEXT
 );
+CREATE TABLE IF NOT EXISTS watchlist_item(
+  slug TEXT PRIMARY KEY,
+  film_id INTEGER,
+  title TEXT NOT NULL,
+  year INTEGER,
+  added_date TEXT,
+  source TEXT NOT NULL,
+  ingested_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_watchlist_film ON watchlist_item(film_id);
 """
 
 
@@ -79,6 +89,18 @@ class WatchEvent:
     watched_date: str | None = None
     rating: float | None = None
     liked: bool = False
+    source: str = "zip"
+
+
+@dataclass(frozen=True)
+class WatchlistItem:
+    """One film on the user's watchlist. `film_id` is None until resolved."""
+
+    film_id: int | None
+    slug: str
+    title: str
+    year: int | None = None
+    added_date: str | None = None
     source: str = "zip"
 
 
@@ -180,30 +202,61 @@ class StateStore:
             ).fetchall()
         return {int(r["film_id"]) for r in rows}
 
+    def replace_watchlist(self, items: Iterable[WatchlistItem]) -> int:
+        """Replace the stored watchlist snapshot in one transaction; return row count."""
+        rows = [
+            (it.slug, it.film_id, it.title, it.year, it.added_date, it.source) for it in items
+        ]
+        with self._lock:
+            self._conn.execute("DELETE FROM watchlist_item")
+            if rows:
+                self._conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO watchlist_item
+                      (slug, film_id, title, year, added_date, source)
+                    VALUES (?,?,?,?,?,?)
+                    """,
+                    rows,
+                )
+            self._conn.commit()
+        return len(rows)
+
+    def watchlist_film_ids(self) -> set[int]:
+        """Resolved film ids currently on the user's watchlist."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT film_id FROM watchlist_item WHERE film_id IS NOT NULL"
+            ).fetchall()
+        return {int(r["film_id"]) for r in rows}
+
     def rebind_film_ids(self, artifact) -> tuple[int, int]:
-        """Re-map stored watch events to `artifact`'s film_ids by slug.
+        """Re-map stored watch events and watchlist items to `artifact`'s film_ids by slug.
 
         Keeps history intact when upgrading between indexes (e.g. data-v1 -> data-v2).
         Returns `(rebound_slugs, unresolved_slugs)`.
         """
         rebound = unresolved = 0
         with self._lock:
-            rows = self._conn.execute("SELECT DISTINCT slug, film_id FROM watch_event").fetchall()
-            updates: list[tuple[int | None, str]] = []
-            for r in rows:
-                slug = r["slug"]
-                film = artifact.by_slug(slug)
-                target_id = film.film_id if film is not None else None
-                if target_id is None:
-                    unresolved += 1
-                if r["film_id"] != target_id:
-                    updates.append((target_id, slug))
-                    if target_id is not None:
-                        rebound += 1
-            if updates:
-                self._conn.executemany(
-                    "UPDATE watch_event SET film_id = ? WHERE slug = ?", updates
-                )
+            changed = False
+            for table in ("watch_event", "watchlist_item"):
+                rows = self._conn.execute(f"SELECT DISTINCT slug, film_id FROM {table}").fetchall()
+                updates: list[tuple[int | None, str]] = []
+                for r in rows:
+                    slug = r["slug"]
+                    film = artifact.by_slug(slug)
+                    target_id = film.film_id if film is not None else None
+                    if table == "watch_event" and target_id is None:
+                        unresolved += 1
+                    if r["film_id"] != target_id:
+                        updates.append((target_id, slug))
+                        if table == "watch_event" and target_id is not None:
+                            rebound += 1
+                if updates:
+                    self._conn.executemany(
+                        f"UPDATE {table} SET film_id = ? WHERE slug = ?", updates
+                    )
+                    changed = True
+            if changed:
                 self._conn.commit()
         return rebound, unresolved
 

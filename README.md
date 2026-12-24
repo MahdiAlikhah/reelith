@@ -83,8 +83,8 @@ Rust/PyO3 vector engine      SQLite local state
 
 | Tool | What it does |
 |---|---|
-| `ingest_letterboxd_data(username \| local_zip_path)` | Load history from an export `.zip` or public username (pass one). |
-| `query_embedding_space(positive_anchor_movies, ...)` | Recommend films near anchor titles, with optional negatives, `director`/`genre`/`year`/`runtime` filters, and `because` attribution. |
+| `ingest_letterboxd_data(username \| local_zip_path)` | Load history from a Letterboxd `.zip`, IMDb `.csv`, Trakt `.zip`/`.json`/`.csv`, or public Letterboxd username (pass one). |
+| `query_embedding_space(positive_anchor_movies, ...)` | Recommend films near anchor titles (or from your watchlist via `watchlist_only=True`), with optional negatives, `director`/`genre`/`year`/`runtime` filters, `because` attribution, and optional live TMDB `watch_region`/`streaming_provider`/`live_discover`. |
 | `record_rl_feedback(movie_id, feedback_type)` | `accept`, `reject_dislike`, or `reject_seen_it`. |
 | `get_watch_history(limit)` | Your logged watches and ratings, newest first. |
 | `get_index_info()` | Index size and per-field metadata coverage. |
@@ -93,10 +93,10 @@ Also exposes prompts (`recommend`, `onboard`) and read-only resources (`reelith:
 
 ## Good to know
 
-- **Zip vs. username:** The Letterboxd export `.zip` (reads diary, ratings, watched, and likes) is the sanctioned, markup-proof path. Passing a public `username` scrapes `/films/diary/` and `/films/ratings/` (which Letterboxd's terms restrict) and falls back to the 100-entry public RSS feed if blocked.
-- **Metadata in `data-v2`:** 159,093 films with `year` (99.9%), `runtime_minutes` (96%), `director` (95%), `genres` (96%), `cast` (89%), and `imdb_id` (95%). Upgrading from `data-v1` automatically rebinds existing watch history by slug.
-- **Unknown titles:** Films outside the index are bridged via live Letterboxd film pages (and optionally TMDB if you set `TMDB_API_KEY`) or reported in `missing_anchors` — never invented.
-- **Overrides:** `REELITH_HOME`, `REELITH_ARTIFACT_DIR`, `REELITH_STATE_DB`, `REELITH_BUNDLE_URL`, `REELITH_NO_BOOTSTRAP=1`, `REELITH_ENABLE_LIVE_FILM_PAGES=0`.
+- **Exports vs. username:** Local exports — Letterboxd `.zip` (diary, ratings, watched, likes, watchlist), IMDb `.csv` (ratings or watchlist), and Trakt `.zip`/`.json`/`.csv` — are the sanctioned, markup-proof path and resolve directly by `imdb_id`/`tmdb_id`. Passing a public Letterboxd `username` scrapes `/films/diary/`, `/films/ratings/`, and `/watchlist/` (which Letterboxd's terms restrict) and falls back to the 100-entry public RSS feed if blocked.
+- **Metadata in `data-v2`:** 159,093 films with `year` (99.9%), `runtime_minutes` (96%), `director` (95%), `genres` (96%), `cast` (89%), `imdb_id` (95%), and `tmdb_id` (100%). Weekly fold-in deltas (`delta.parquet`) append new releases into the frozen 64-d space without retraining SVD; upgrading from `data-v1` automatically rebinds existing watch history by slug.
+- **Unknown titles & optional live TMDB:** Films outside the index are bridged via live Letterboxd film pages (or TMDB if you set `TMDB_API_KEY`) or reported in `missing_anchors` — never invented. Setting `TMDB_API_KEY` also unlocks JustWatch streaming availability (`watch_region` / `streaming_provider`) and on-the-fly `live_discover=True` for brand-new releases.
+- **Overrides:** `REELITH_HOME`, `REELITH_ARTIFACT_DIR`, `REELITH_STATE_DB`, `REELITH_BUNDLE_URL`, `REELITH_DELTA_URL`, `REELITH_NO_BOOTSTRAP=1`, `REELITH_ENABLE_LIVE_FILM_PAGES=0`, `TMDB_API_KEY`.
 
 ## Develop
 

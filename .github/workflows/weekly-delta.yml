@@ -1,0 +1,65 @@
+name: Weekly Fold-In Delta
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Release lookback window in days"
+        default: "120"
+      max_films:
+        description: "Max new films to fold in per run"
+        default: "500"
+
+permissions:
+  contents: write
+
+jobs:
+  foldin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          enable-cache: true
+
+      - name: Check TMDB_API_KEY secret
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: |
+          if [ -z "$TMDB_API_KEY" ]; then
+            echo "Set repository secret TMDB_API_KEY to enable weekly fold-in deltas." >&2
+            exit 1
+          fi
+
+      - name: Install
+        run: uv sync
+
+      - name: Download base data-v2 bundle (and existing delta if present)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data/artifacts/v2
+          gh release download data-v2 -D data/artifacts/v2 -p "embeddings.bin" -p "films.sidecar.parquet" -p "meta.json"
+          gh release download data-v2 -D data/artifacts/v2 -p "delta.parquet" || true
+
+      - name: Build weekly fold-in delta
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: |
+          uv run python -m reelith.prep foldin \
+            --base data/artifacts/v2 \
+            --out data/artifacts/v2/delta.parquet \
+            --days "${{ inputs.days || '120' }}" \
+            --max-films "${{ inputs.max_films || '500' }}"
+
+      - name: Publish delta.parquet to data-v2 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload data-v2 data/artifacts/v2/delta.parquet --clobber

@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import zipfile
 from pathlib import Path
 
 import pytest
 
 from reelith.artifact import Artifact
-from reelith.ingest import archive, scraper
+from reelith.ingest import archive, exports, scraper
 from reelith.ingest.fetcher import RateLimiter
-from reelith.ingest.models import parse_rating, parse_year, slug_from_uri
+from reelith.ingest.models import parse_rating, parse_rating_10, parse_year, slug_from_uri
 from reelith.state import StateStore
 
 from .fixtures_html import (
@@ -429,3 +430,220 @@ def test_zip_reads_watched_and_likes(tmp_dir, state):
     assert by_id[1] is True
     assert by_id[5] is True
     assert by_id[4] is False
+
+
+def test_zip_reads_watchlist_without_marking_watched(tmp_dir, state):
+    wl_csv = (
+        "Date,Name,Year,Letterboxd URI\n"
+        "2025-01-10,Cure,1997,https://letterboxd.com/film/cure/\n"
+        "2025-01-11,Stalker,1979,https://letterboxd.com/film/stalker/\n"
+    )
+    z = tmp_dir / "wl.zip"
+    with zipfile.ZipFile(z, "w") as arc:
+        arc.writestr("diary.csv", DIARY_CSV.encode("utf-8-sig"))
+        arc.writestr("watchlist.csv", wl_csv.encode("utf-8-sig"))
+
+    stub = StubArtifact(
+        {
+            "parasite-2019": (1, "Parasite", 2019),
+            "cure": (10, "Cure", 1997),
+            "stalker": (11, "Stalker", 1979),
+        }
+    )
+    archive.ingest_from_zip(z, state=state, artifact=stub)
+    assert state.watchlist_film_ids() == {10, 11}
+    assert not ({10, 11} & state.watched_film_ids())
+
+
+def test_scraper_reads_watchlist(state):
+    stub = StubArtifact(
+        {
+            "parasite-2019": (1, "Parasite", 2019),
+            "oldboy-2003": (2, "Oldboy", 2003),
+            "portrait-of-a-lady-on-fire-2019": (3, "Portrait of a Lady on Fire", 2019),
+            "in-the-mood-for-love-2000": (4, "In the Mood for Love", 2000),
+            "unrated-film-2021": (5, "Unrated Film", 2021),
+        }
+    )
+    pages = _scraper_pages()
+    pages["https://letterboxd.com/tester/watchlist/page/1/"] = RATINGS_PAGE_2
+    pages["https://letterboxd.com/tester/watchlist/page/2/"] = None
+    asyncio.run(
+        scraper.ingest_from_username("tester", state=state, artifact=stub, fetch=FakeFetcher(pages))
+    )
+    assert state.watchlist_film_ids() == {4, 5}
+
+
+# -- IMDb CSV & Trakt exports ----------------------------------------------
+@pytest.mark.parametrize(
+    "raw,expected",
+    [("10", 5.0), ("9", 4.5), ("1", 0.5), (7, 3.5), ("", None), ("0", None), ("11", None)],
+)
+def test_parse_rating_10(raw, expected):
+    assert parse_rating_10(raw) == expected
+
+
+def test_artifact_id_lookups(artifact):
+    f0 = artifact.films[0]
+    assert artifact.by_imdb_id(f0.imdb_id.upper()) == f0
+    assert artifact.by_tmdb_id(f0.tmdb_id) == f0
+    assert artifact.by_imdb_id("tt999999999") is None
+    assert artifact.by_tmdb_id(999999999) is None
+
+
+def test_imdb_ratings_csv_resolves_by_const_and_skips_tv(tmp_dir, state, artifact):
+    f0, f1 = artifact.films[0], artifact.films[1]
+    csv_text = (
+        "Const,Your Rating,Date Rated,Title,URL,Title Type,IMDb Rating,Runtime (mins),Year\n"
+        f"{f0.imdb_id},9,2024-05-01,Different Localized Title,"
+        f"https://imdb.com/title/{f0.imdb_id}/,Movie,8.5,120,{f0.year}\n"
+        f"{f1.imdb_id},7,2024-05-02,Amélie,"
+        f"https://imdb.com/title/{f1.imdb_id}/,TV Movie,7.8,100,{f1.year}\n"
+        "tt0903747,10,2024-05-03,Breaking Bad,"
+        "https://imdb.com/title/tt0903747/,TV Series,9.5,45,2008\n"
+    )
+    p = tmp_dir / "ratings.csv"
+    # Latin-1 encoding (common on real IMDb exports with accented titles).
+    p.write_bytes(csv_text.encode("latin-1"))
+
+    res = exports.ingest_from_path(p, state=state, artifact=artifact)
+    assert res.source == "imdb"
+    assert res.counts.new == 2
+    assert res.unresolved == []
+    assert state.watched_film_ids() == {f0.film_id, f1.film_id}
+    by_id = {r["film_id"]: r["rating"] for r in state.rated_history()}
+    assert by_id == {f0.film_id: 4.5, f1.film_id: 3.5}
+    # Canonical artifact slug stored so rebind_film_ids and cross-source dedupe work.
+    assert {e["slug"] for e in state.watch_history(10)} == {f0.slug, f1.slug}
+    # Re-ingest is idempotent.
+    again = exports.ingest_from_path(p, state=state, artifact=artifact)
+    assert again.counts.new == 0
+
+
+def test_imdb_watchlist_csv_populates_watchlist_only(tmp_dir, state, artifact):
+    f2, f3 = artifact.films[2], artifact.films[3]
+    csv_text = (
+        "Position,Const,Created,Modified,Description,Title,URL,Title Type,Year\n"
+        f"1,{f2.imdb_id},2025-01-10,2025-01-10,,{f2.title},"
+        f"https://imdb.com/title/{f2.imdb_id}/,Movie,{f2.year}\n"
+        f"2,{f3.imdb_id},2025-01-11,2025-01-11,,{f3.title},"
+        f"https://imdb.com/title/{f3.imdb_id}/,Short,{f3.year}\n"
+        "3,tt0944947,2025-01-12,2025-01-12,,Game of Thrones,"
+        "https://imdb.com/title/tt0944947/,TV Series,2011\n"
+    )
+    p = tmp_dir / "watchlist.csv"
+    p.write_bytes(csv_text.encode("utf-8-sig"))
+
+    res = exports.ingest_from_path(p, state=state, artifact=artifact)
+    assert res.source == "imdb"
+    assert res.counts.total == 0
+    assert state.watchlist_film_ids() == {f2.film_id, f3.film_id}
+    assert state.watched_film_ids() == set()
+
+
+def test_trakt_gdpr_zip_merges_history_ratings_and_watchlist(tmp_dir, state, artifact):
+    f0, f1, f2 = artifact.films[0], artifact.films[1], artifact.films[2]
+    history = [
+        {
+            "watched_at": "2024-06-10T21:00:00.000Z",
+            "type": "movie",
+            "movie": {
+                "title": "Alias Title",
+                "year": f0.year,
+                "ids": {"trakt": 1, "slug": "wrong-slug", "imdb": f0.imdb_id, "tmdb": f0.tmdb_id},
+            },
+        },
+        {
+            "watched_at": "2024-06-11T21:00:00.000Z",
+            "type": "episode",
+            "episode": {"title": "Pilot", "ids": {"imdb": "tt0000001"}},
+        },
+    ]
+    ratings = [
+        {
+            "rated_at": "2024-06-10T23:00:00.000Z",
+            "rating": 9,
+            "type": "movie",
+            "movie": {"title": "Alias Title", "year": f0.year, "ids": {"imdb": f0.imdb_id}},
+        },
+        {
+            "rated_at": "2024-07-01T10:00:00.000Z",
+            "rating": 8,
+            "type": "movie",
+            "movie": {"title": "Only TMDB Match", "year": f1.year, "ids": {"tmdb": f1.tmdb_id}},
+        },
+    ]
+    watchlist = [
+        {
+            "listed_at": "2025-02-01T00:00:00.000Z",
+            "type": "movie",
+            "movie": {"title": f2.title, "year": f2.year, "ids": {"tmdb": f2.tmdb_id}},
+        }
+    ]
+    z = tmp_dir / "trakt-export.zip"
+    with zipfile.ZipFile(z, "w") as arc:
+        arc.writestr("user/watched/history-1.json", json.dumps(history))
+        arc.writestr("user/watched/history-shows.json", json.dumps([{"type": "episode"}]))
+        arc.writestr("user/ratings/ratings-movies.json", json.dumps(ratings))
+        arc.writestr("user/lists/watchlist.json", json.dumps(watchlist))
+
+    res = exports.ingest_from_path(z, state=state, artifact=artifact)
+    assert res.source == "trakt"
+    assert res.counts.new == 2
+    assert res.unresolved == []
+    assert state.watched_film_ids() == {f0.film_id, f1.film_id}
+    assert state.watchlist_film_ids() == {f2.film_id}
+    by_id = {r["film_id"]: (r["rating"], r["watched_date"]) for r in state.rated_history()}
+    assert by_id[f0.film_id] == (4.5, "2024-06-10")
+    assert by_id[f1.film_id] == (4.0, "2024-07-01")
+
+
+def test_trakt_standalone_json_and_csv(tmp_dir, state, artifact):
+    f4, f5, f6 = artifact.films[4], artifact.films[5], artifact.films[6]
+    bundle = {
+        "watched": [
+            {
+                "last_watched_at": "2024-08-01T12:00:00Z",
+                "movie": {"title": f4.title, "year": f4.year, "ids": {"tmdb": f4.tmdb_id}},
+            }
+        ],
+        "watchlist": [
+            {
+                "listed_at": "2024-08-02T12:00:00Z",
+                "type": "movie",
+                "movie": {"title": f5.title, "year": f5.year, "ids": {"imdb": f5.imdb_id}},
+            }
+        ],
+    }
+    jp = tmp_dir / "trakt.json"
+    jp.write_text(json.dumps(bundle), encoding="utf-8")
+    r1 = exports.ingest_from_path(jp, state=state, artifact=artifact)
+    assert r1.source == "trakt" and r1.counts.new == 1
+    assert f4.film_id in state.watched_film_ids()
+    assert state.watchlist_film_ids() == {f5.film_id}
+
+    cp = tmp_dir / "trakt-ratings.csv"
+    cp.write_text(
+        "rated_at,type,title,year,trakt_id,imdb_id,tmdb_id,rating\n"
+        f"2024-09-01T00:00:00Z,movie,{f6.title},{f6.year},99,{f6.imdb_id},{f6.tmdb_id},10\n"
+        "2024-09-02T00:00:00Z,show,Some Show,2020,100,tt0000099,999,8\n",
+        encoding="utf-8",
+    )
+    r2 = exports.ingest_from_path(cp, state=state, artifact=artifact)
+    assert r2.source == "trakt" and r2.counts.new == 1
+    assert f6.film_id in state.watched_film_ids()
+
+
+def test_export_error_cases(tmp_dir, state, artifact):
+    bad_csv = tmp_dir / "random.csv"
+    bad_csv.write_text("col_a,col_b\n1,2\n", encoding="utf-8")
+    with pytest.raises(archive.IngestError, match="neither an IMDb CSV"):
+        exports.ingest_from_path(bad_csv, state=state, artifact=artifact)
+
+    empty_trakt = tmp_dir / "empty.json"
+    empty_trakt.write_text("[]", encoding="utf-8")
+    with pytest.raises(archive.IngestError, match="no Trakt movie entries"):
+        exports.ingest_from_path(empty_trakt, state=state, artifact=artifact)
+
+    with pytest.raises(archive.IngestError, match="not found"):
+        exports.ingest_from_path(tmp_dir / "missing.csv", state=state, artifact=artifact)

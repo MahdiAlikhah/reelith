@@ -19,12 +19,14 @@ from reelith.ingest.models import (
     slug_from_name,
     slug_from_uri,
     to_watch_events,
+    to_watchlist_items,
 )
 
 DIARY_NAME = "diary.csv"
 RATINGS_NAME = "ratings.csv"
 WATCHED_NAME = "watched.csv"
 LIKES_NAME = "likes/films.csv"
+WATCHLIST_NAME = "watchlist.csv"
 
 DIARY_COLUMNS = {"Date", "Name", "Year", "Letterboxd URI"}
 RATINGS_COLUMNS = {"Name", "Year", "Letterboxd URI", "Rating"}
@@ -93,6 +95,7 @@ def ingest_from_zip(zip_path: str | Path, *, state, artifact) -> IngestResult:
         raise IngestError(f"export archive not found: {path}")
 
     entries: list[RawEntry] = []
+    watchlist_entries: list[RawEntry] | None = None
     seen_slugs: set[str] = set()
     liked_slugs: set[str] = set()
     with zipfile.ZipFile(path) as archive:
@@ -100,11 +103,16 @@ def ingest_from_zip(zip_path: str | Path, *, state, artifact) -> IngestResult:
         ratings = _read_csv(archive, RATINGS_NAME)
         watched = _read_csv(archive, WATCHED_NAME)
         likes = _read_csv(archive, LIKES_NAME)
-        if diary is None and ratings is None and watched is None:
+        watchlist = _read_csv(archive, WATCHLIST_NAME)
+        if diary is None and ratings is None and watched is None and watchlist is None:
             raise IngestError(
-                f"{path.name} contains neither {DIARY_NAME}, {RATINGS_NAME}, nor {WATCHED_NAME}; "
-                f"members: {archive.namelist()}"
+                f"{path.name} contains neither {DIARY_NAME}, {RATINGS_NAME}, "
+                f"{WATCHED_NAME}, nor {WATCHLIST_NAME}; members: {archive.namelist()}"
             )
+        if watchlist is not None:
+            if watchlist:
+                _require(watchlist[0], WATCHLIST_NAME, WATCHED_COLUMNS)
+            watchlist_entries = _entries_from(watchlist, WATCHLIST_NAME, with_date=True)
         liked_entries: list[RawEntry] = []
         if likes is not None:
             if likes:
@@ -176,5 +184,7 @@ def ingest_from_zip(zip_path: str | Path, *, state, artifact) -> IngestResult:
 
     film_ids, unresolved = resolve_slugs(unique, artifact, state)
     counts = state.upsert_watch_events(to_watch_events(unique, film_ids, "zip"))
+    if watchlist_entries is not None:
+        state.replace_watchlist(to_watchlist_items(watchlist_entries, artifact, "zip"))
     state.record_ingest_run("zip", {"path": path.name}, counts)
     return IngestResult(source="zip", counts=counts, unresolved=unresolved)

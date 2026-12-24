@@ -36,6 +36,7 @@ BAR_WIDTH = 28
 #: Files the server actually opens at runtime. `train.parquet` is a build input
 #: and is never needed once these exist.
 BUNDLE_FILES = ("embeddings.bin", "films.sidecar.parquet", "meta.json")
+DELTA_FILE = "delta.parquet"
 
 #: Where the prebuilt index lives. Tagged `data-vN` independently of code
 #: releases, so a code-only release never breaks this URL for existing installs.
@@ -58,6 +59,50 @@ def bootstrap_disabled() -> bool:
 
 def bundle_url() -> str:
     return os.environ.get("REELITH_BUNDLE_URL", BUNDLE_URL).rstrip("/")
+
+
+def delta_url() -> str | None:
+    raw = os.environ.get("REELITH_DELTA_URL")
+    if raw is not None:
+        cleaned = raw.strip()
+        return None if cleaned.lower() in {"", "0", "false", "no", "off", "none"} else cleaned
+    return f"{bundle_url()}/{DELTA_FILE}"
+
+
+def refresh_delta(
+    artifact_dir: str | Path,
+    *,
+    max_age_hours: float = 24.0,
+    timeout: float = 10.0,
+    log=default_log,
+) -> bool:
+    """Best-effort fetch of optional `delta.parquet`; never fails startup on 404/offline."""
+    if bootstrap_disabled():
+        return False
+    url = delta_url()
+    if not url:
+        return False
+    dest = Path(artifact_dir) / DELTA_FILE
+    if dest.exists() and max_age_hours > 0:
+        age_hours = (time.time() - dest.stat().st_mtime) / 3600.0
+        if age_hours < max_age_hours:
+            return False
+    try:
+        import httpx
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        with httpx.stream("GET", url, timeout=timeout, follow_redirects=True) as r:
+            if r.status_code == 404:
+                return False
+            r.raise_for_status()
+            with tmp.open("wb") as f:
+                for chunk in r.iter_bytes(chunk_size=1 << 18):
+                    f.write(chunk)
+        tmp.replace(dest)
+        return True
+    except Exception:
+        return False
 
 
 def default_artifact_dir() -> Path:

@@ -93,6 +93,27 @@ def cmd_v2(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_foldin(args: argparse.Namespace) -> int:
+    from reelith.foldin import build_delta
+    from reelith.oov import TmdbClient
+
+    out = Path(args.out) if args.out else Path(args.base) / "delta.parquet"
+    stats = build_delta(
+        args.base,
+        out,
+        tmdb=TmdbClient(),
+        since=args.since,
+        until=args.until,
+        days=args.days,
+        min_votes=args.min_votes,
+        max_films=args.max_films,
+        max_pages=args.max_pages,
+        existing=args.existing,
+    )
+    print(f"wrote fold-in delta -> {out}  ({stats})")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m reelith.prep")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -145,6 +166,20 @@ def main(argv: list[str] | None = None) -> int:
     v2.add_argument("--max-ratings", type=int, default=None)
     v2.add_argument("--seed", type=int, default=42)
     v2.set_defaults(func=cmd_v2)
+
+    fi = sub.add_parser(
+        "foldin", help="fold recent TMDB releases into delta.parquet without retraining SVD"
+    )
+    fi.add_argument("--base", default="data/artifacts/v2")
+    fi.add_argument("--out", default=None, help="output parquet (default: <base>/delta.parquet)")
+    fi.add_argument("--existing", default=None, help="prior delta.parquet to preserve and extend")
+    fi.add_argument("--since", default=None, help="YYYY-MM-DD lower release bound")
+    fi.add_argument("--until", default=None, help="YYYY-MM-DD upper release bound")
+    fi.add_argument("--days", type=int, default=120, help="lookback window when --since is omitted")
+    fi.add_argument("--min-votes", type=int, default=50)
+    fi.add_argument("--max-films", type=int, default=500)
+    fi.add_argument("--max-pages", type=int, default=25)
+    fi.set_defaults(func=cmd_foldin)
 
     args = p.parse_args(argv)
     return args.func(args)

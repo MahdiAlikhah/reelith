@@ -15,9 +15,36 @@ from reelith.artifact import normalize_title
 
 TMDB_BASE = "https://api.themoviedb.org/3"
 CACHE_TTL_DAYS = 90
+PROVIDERS_TTL_DAYS = 7
+DISCOVER_TTL_DAYS = 1
 MIN_PROXIES = 3
 MAX_PROXIES = 5
 FUZZY_THRESHOLD = 0.9
+
+TMDB_GENRE_IDS: dict[str, int] = {
+    "action": 28,
+    "adventure": 12,
+    "animation": 16,
+    "comedy": 35,
+    "crime": 80,
+    "documentary": 99,
+    "drama": 18,
+    "family": 10751,
+    "fantasy": 14,
+    "history": 36,
+    "horror": 27,
+    "music": 10402,
+    "mystery": 9648,
+    "romance": 10749,
+    "science fiction": 878,
+    "sci-fi": 878,
+    "scifi": 878,
+    "sf": 878,
+    "tv movie": 10770,
+    "thriller": 53,
+    "war": 10752,
+    "western": 37,
+}
 
 
 class MissingAnchorError(RuntimeError):
@@ -77,10 +104,10 @@ class TmdbClient:
     def has_key(self) -> bool:
         return bool(self._key)
 
-    def _cache_get(self, key: str) -> dict | None:
+    def _cache_get(self, key: str, ttl_days: int = CACHE_TTL_DAYS) -> dict | None:
         if self._state is None:
             return None
-        raw = self._state.tmdb_cache_get(key, CACHE_TTL_DAYS)
+        raw = self._state.tmdb_cache_get(key, ttl_days)
         return json.loads(raw) if raw else None
 
     def _cache_put(self, key: str, payload: dict) -> None:
@@ -93,11 +120,11 @@ class TmdbClient:
         """Stable cache key for one request; shared by reads and writes."""
         return path + "?" + "&".join(f"{k}={v}" for k, v in sorted(params.items()))
 
-    def _get(self, path: str, params: dict) -> dict | None:
+    def _get(self, path: str, params: dict, *, ttl_days: int = CACHE_TTL_DAYS) -> dict | None:
         import httpx  # local import keeps the module importable without httpx
 
         cache_key = self.cache_key(path, params)
-        cached = self._cache_get(cache_key)
+        cached = self._cache_get(cache_key, ttl_days)
         if cached is not None:
             return cached
         if not self.has_key:
@@ -130,6 +157,74 @@ class TmdbClient:
 
     def credits(self, movie_id: int) -> dict | None:
         return self._get(f"/movie/{movie_id}/credits", {})
+
+    def movie_bundle(self, movie_id: int) -> dict | None:
+        """One-call TMDB details + credits + recommendations + similar + external_ids."""
+        return self._get(
+            f"/movie/{int(movie_id)}",
+            {"append_to_response": "credits,recommendations,similar,external_ids"},
+        )
+
+    def discover_movies(
+        self,
+        *,
+        release_date_gte: str | None = None,
+        release_date_lte: str | None = None,
+        min_votes: int = 50,
+        genre: str | None = None,
+        watch_region: str | None = None,
+        sort_by: str = "popularity.desc",
+        page: int = 1,
+    ) -> list[dict]:
+        """Query TMDB `/discover/movie` (cached 24h) for recent or filtered films."""
+        params: dict[str, str] = {
+            "include_adult": "false",
+            "include_video": "false",
+            "sort_by": sort_by,
+            "vote_count.gte": str(max(0, int(min_votes))),
+            "page": str(max(1, int(page))),
+        }
+        if release_date_gte:
+            params["primary_release_date.gte"] = release_date_gte
+        if release_date_lte:
+            params["primary_release_date.lte"] = release_date_lte
+        if genre:
+            gid = TMDB_GENRE_IDS.get(genre.strip().casefold())
+            if gid is not None:
+                params["with_genres"] = str(gid)
+        if watch_region:
+            params["watch_region"] = watch_region.strip().upper()
+        payload = self._get("/discover/movie", params, ttl_days=DISCOVER_TTL_DAYS)
+        return list((payload or {}).get("results") or [])
+
+    def watch_providers(self, movie_id: int, region: str = "US") -> dict | None:
+        """Streaming/rent/buy availability for one movie in `region` (JustWatch via TMDB)."""
+        payload = self._get(
+            f"/movie/{int(movie_id)}/watch/providers", {}, ttl_days=PROVIDERS_TTL_DAYS
+        )
+        if not payload:
+            return None
+        code = region.strip().upper()
+        entry = (payload.get("results") or {}).get(code)
+        if not isinstance(entry, dict):
+            return None
+
+        def _names(key: str) -> list[str]:
+            seen: list[str] = []
+            for p in entry.get(key) or []:
+                name = str(p.get("provider_name") or "").strip()
+                if name and name not in seen:
+                    seen.append(name)
+            return seen
+
+        return {
+            "region": code,
+            "flatrate": _names("flatrate"),
+            "free": list(dict.fromkeys(_names("free") + _names("ads"))),
+            "rent": _names("rent"),
+            "buy": _names("buy"),
+            "link": entry.get("link"),
+        }
 
     def lookup(self, title: str, year: int | None) -> FilmMeta | None:
         """Search a title and assemble the metadata proxy scoring needs."""

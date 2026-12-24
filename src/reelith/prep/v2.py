@@ -142,12 +142,26 @@ def load_v2_films(films_path: Path) -> list[dict]:
     genres_col = _opt_col(schema, ("genres",))
     themes_col = _opt_col(schema, ("themes",))
     imdb_col = _opt_col(schema, ("imdb_id", "imdb"))
+    tmdb_col = _opt_col(schema, ("tmdb_id", "tmdb"))
     count_col = _opt_col(schema, ("num_ratings", "rating_count", "ratings_count"))
 
-    cols = [c for c in (
-        slug_col, title_col, year_col, runtime_col, dir_col,
-        cast_col, genres_col, themes_col, imdb_col, count_col,
-    ) if c is not None]
+    cols = [
+        c
+        for c in (
+            slug_col,
+            title_col,
+            year_col,
+            runtime_col,
+            dir_col,
+            cast_col,
+            genres_col,
+            themes_col,
+            imdb_col,
+            tmdb_col,
+            count_col,
+        )
+        if c is not None
+    ]
     table = pq.read_table(films_path, columns=cols).to_pydict()
     n = len(table[slug_col])
 
@@ -175,6 +189,7 @@ def load_v2_films(films_path: Path) -> list[dict]:
             "genres": _as_list(table[genres_col][i]) if genres_col else [],
             "themes": _as_list(table[themes_col][i]) if themes_col else [],
             "imdb_id": _clean_imdb(table[imdb_col][i]) if imdb_col else None,
+            "tmdb_id": _as_int(table[tmdb_col][i]) if tmdb_col else None,
             "rating_count": rc,
             "cast": (_as_list(table[cast_col][i]) if cast_col else [])[:MAX_CAST],
         }
@@ -213,6 +228,7 @@ def inspect_v2(raw_dir: str | Path = DEFAULT_RAW_DIR) -> dict:
         "genres": sum(1 for f in films if f["genres"]),
         "cast": sum(1 for f in films if f["cast"]),
         "imdb_id": sum(1 for f in films if f["imdb_id"] is not None),
+        "tmdb_id": sum(1 for f in films if f["tmdb_id"] is not None),
         "rating_count": sum(1 for f in films if f["rating_count"] is not None),
     }
     return {

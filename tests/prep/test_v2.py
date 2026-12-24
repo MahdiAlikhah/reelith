@@ -34,6 +34,7 @@ def _write_v2_raw(raw_dir: Path, n_films: int = 24, n_users: int = 20) -> Path:
         ],
         "themes": [["moody"] for _ in range(n_films)],
         "imdb_id": [f"tt{2000000 + i}" for i in range(n_films)],
+        "tmdb_id": [50000 + i for i in range(n_films)],
         "num_ratings": [500 - i * 10 for i in range(n_films)],
     }
     pq.write_table(pa.table(films_rows), raw_dir / "films.parquet")
@@ -73,6 +74,7 @@ def test_inspect_v2_reports_coverage_and_names_missing_columns(tmp_dir):
     summary = v2.inspect_v2(raw)
     assert summary["unique_films"] == 24
     assert summary["coverage"]["imdb_id"] == 24
+    assert summary["coverage"]["tmdb_id"] == 24
     assert summary["coverage"]["cast"] == 24
 
     bad = tmp_dir / "bad"
@@ -107,6 +109,7 @@ def test_build_v2_roundtrips_metadata_and_sampled_users(tmp_dir):
     assert f0.director == "Director A, Director B"
     assert len(f0.cast) == v2.MAX_CAST
     assert f0.imdb_id == "tt2000000"
+    assert f0.tmdb_id == 50000
     assert f0.rating_count == 500
     # Unrated film still exists in sidecar with a unit vector.
     unrated = art.by_slug("film-23")
@@ -121,11 +124,12 @@ def test_v1_sidecar_without_v2_columns_still_loads(tmp_dir):
     (art_dir / "embeddings.bin").write_bytes((toy / "embeddings.bin").read_bytes())
     (art_dir / "meta.json").write_bytes((toy / "meta.json").read_bytes())
     t = pq.read_table(toy / "films.sidecar.parquet").drop_columns(
-        ["imdb_id", "rating_count", "cast"]
+        ["imdb_id", "rating_count", "cast", "tmdb_id"]
     )
     pq.write_table(t, art_dir / "films.sidecar.parquet")
 
     loaded = Artifact(art_dir)
     assert loaded.films[0].imdb_id is None
+    assert loaded.films[0].tmdb_id is None
     assert loaded.films[0].rating_count is None
     assert loaded.films[0].cast == ()

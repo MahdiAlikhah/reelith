@@ -20,11 +20,13 @@ from reelith.ingest.models import (
     resolve_slugs,
     slug_from_uri,
     to_watch_events,
+    to_watchlist_items,
 )
 
 BASE = "https://letterboxd.com"
 DIARY_PATH = "/{username}/films/diary/"
 RATINGS_PATH = "/{username}/films/ratings/"
+WATCHLIST_PATH = "/{username}/watchlist/"
 RATED_CLASS_RE = re.compile(r"rated-(\d+)")
 
 
@@ -216,9 +218,20 @@ async def ingest_from_username(
         def ratings_url(page: int) -> str:
             return f"{BASE}{RATINGS_PATH.format(username=username)}page/{page}/"
 
-        diary_entries, ratings_entries = await asyncio.gather(
+        def watchlist_url(page: int) -> str:
+            return f"{BASE}{WATCHLIST_PATH.format(username=username)}page/{page}/"
+
+        async def _safe_watchlist() -> list[RawEntry]:
+            try:
+                return await _paginate(fetcher, watchlist_url, parse_ratings_page, max_pages, "wl")
+            except Exception:
+                # Private or empty watchlists must never fail diary/ratings ingest.
+                return []
+
+        diary_entries, ratings_entries, watchlist_entries = await asyncio.gather(
             _paginate(fetcher, diary_url, parse_diary_page, max_pages, "diary"),
             _paginate(fetcher, ratings_url, parse_ratings_page, max_pages, "ratings"),
+            _safe_watchlist(),
         )
     finally:
         if owns_fetcher:
@@ -237,5 +250,7 @@ async def ingest_from_username(
 
     film_ids, unresolved = resolve_slugs(unique, artifact, state)
     counts = state.upsert_watch_events(to_watch_events(unique, film_ids, "scrape"))
+    if watchlist_entries:
+        state.replace_watchlist(to_watchlist_items(watchlist_entries, artifact, "scrape"))
     state.record_ingest_run("scrape", {"username": username}, counts)
     return IngestResult(source="scrape", counts=counts, unresolved=unresolved)
