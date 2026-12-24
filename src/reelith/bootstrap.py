@@ -28,7 +28,6 @@ import time
 from pathlib import Path
 
 DATASET = "titouann/letterboxd-10m-movies-ratings-2025"
-DEFAULT_HOME = Path.home() / ".reelith"
 RAW_NAME = "train.parquet"
 ARTIFACT_NAME = "artifact"
 BAR_WIDTH = 28
@@ -50,7 +49,8 @@ def default_log(message: str) -> None:
 
 
 def home() -> Path:
-    return Path(os.environ.get("REELITH_HOME", DEFAULT_HOME)).expanduser()
+    explicit = os.environ.get("REELITH_HOME")
+    return Path(explicit).expanduser() if explicit else Path.home() / ".reelith"
 
 
 def bootstrap_disabled() -> bool:

@@ -164,6 +164,7 @@ def test_doctor_fetch_downloads_missing_index(tmp_dir, monkeypatch, capsys):
         return target
 
     monkeypatch.setattr(bootstrap, "build_if_missing", fake_fetch)
+    monkeypatch.setattr(bootstrap, "refresh_delta", lambda *a, **k: False)
     monkeypatch.setattr(
         "httpx.get", lambda *a, **k: (_ for _ in ()).throw(ConnectionError("offline"))
     )

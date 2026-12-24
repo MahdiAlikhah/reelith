@@ -122,6 +122,7 @@ def test_successful_call_returns_conforming_structured_content(session):
     structured = result["structuredContent"]
     assert set(structured) == {
         "results",
+        "live_results",
         "missing_anchors",
         "region_size",
         "mode",
