@@ -101,3 +101,17 @@ def test_ratings_change_the_policy_centroid(tmp_dir):
         assert reversed_ @ hate_vec > reversed_ @ love_vec
     finally:
         ctx.close()
+
+
+def test_least_misery_beats_polarizing_average():
+    from reelith.rl import least_misery_score
+
+    # Person A loves dim 0, Person B loves dim 1; mutual overlap sits along (1, 1).
+    p_a = np.array([1.0, 0.0, 0.0])
+    p_b = np.array([0.0, 1.0, 0.0])
+    polarizing = np.array([0.92, -0.39, 0.0])  # A loves it, B dislikes it
+    overlap = np.array([0.7071, 0.7071, 0.0])  # Both enjoy it
+
+    combined, per_person = least_misery_score(np.vstack([polarizing, overlap]), [p_a, p_b])
+    assert per_person.shape == (2, 2)
+    assert combined[1] > combined[0] + 0.5

@@ -5,9 +5,9 @@
 [![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
-A local, offline-capable film recommender for your Letterboxd history, exposed as an MCP server.
+**A local, offline-first MCP server for grounded film recommendations from your Letterboxd, IMDb, or Trakt history.**
 
-Tell your AI client what you're in the mood for. It picks a few anchor films (*Fight Club*, *Nightcrawler*) and hands them to a local Rust vector engine trained on 145M Letterboxd ratings — so recommendations come from real taste math over your history, not an LLM guessing from memory. Nothing about your taste leaves your machine.
+Tell your AI assistant what you're in the mood for — or who you're watching with. Instead of guessing movies from LLM memory, it hands anchor titles to a local Rust vector engine trained on **145M ratings across 159,093 films**, masks everything you've already seen, and returns real taste-matched picks with verifiable reasons. Your watch history never leaves your machine.
 
 <p align="center">
   <a href="https://reelith.go.altare.global/">
@@ -22,21 +22,29 @@ Tell your AI client what you're in the mood for. It picks a few anchor films (*F
   </a>
 </p>
 
+## Why use reelith
+
+- **Grounded picks, zero hallucinations:** Every recommendation comes from real collaborative-filtering vectors (145M Letterboxd ratings), with engine-computed `because` (closest anchor) and `because_history` (closest 4★+/liked film) attribution.
+- **Watchlist triage:** Pass `watchlist_only=True` to rank only films sitting on your Letterboxd, IMDb, or Trakt watchlist — with or without mood anchors.
+- **Watch-Together group blend (2, 3, 4+ people):** Load friends once via `profile="name"`, then call `blend_with=["alex", "sam", ...]`. Masks the union of everyone's watched films, prioritizes shared watchlists, scores by least-misery overlap (`0.5·mean + 0.5·min`), and returns per-person `group_fit`.
+- **Works with Letterboxd, IMDb & Trakt:** Auto-detects Letterboxd `.zip` (or public username), IMDb `.csv` (ratings or watchlist), and Trakt `.zip`/`.json`/`.csv`, resolving directly by `imdb_id` and `tmdb_id`.
+- **Fresh releases + optional streaming filters:** Weekly fold-in deltas (`delta.parquet`) add recent releases into the frozen vector space without retraining. Set `TMDB_API_KEY` to unlock JustWatch streaming availability (`watch_region`, `streaming_provider`) and on-the-fly `live_discover=True` for brand-new films.
+
 ## Quick start
 
-Needs Python 3.11+ and [uv](https://docs.astral.sh/uv/) (ships prebuilt Rust wheels — no compiler needed).
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/) (ships prebuilt Rust wheels — no compiler needed).
 
 ```bash
-uvx reelith doctor --fetch   # downloads the ~59 MB index visibly and checks your setup
+uvx reelith doctor --fetch   # downloads the ~59 MB index visibly and verifies your setup
 ```
 
-Then register `uvx reelith` in your MCP client:
+Add `reelith` to Claude Code:
 
 ```bash
 claude mcp add reelith -- uvx reelith
 ```
 
-Or drop this into any stdio MCP config:
+Or drop this into any stdio MCP client config:
 
 ```json
 { "mcpServers": { "reelith": { "command": "uvx", "args": ["reelith"] } } }
@@ -57,46 +65,48 @@ See [docs/client-config.md](docs/client-config.md) for env vars and [docs/SYSTEM
 
 </details>
 
-The first run caches the 159k-film `data-v2` vector index (~59 MB) in `~/.reelith/artifact/` and your local state in `~/.reelith/user_state.db`. After that, queries run offline off mmap'd vectors. If the prebuilt bundle is unreachable, reelith falls back to rebuilding locally from the public 10M ratings dataset.
+First run caches the `data-v2` index (~59 MB) in `~/.reelith/artifact/` and local state in `~/.reelith/user_state.db`. After that, queries run offline off mmap'd vectors in milliseconds.
+
+## MCP surface (for agents & integrations)
+
+`reelith` exposes **5 structured-output tools** over stdio, plus MCP `instructions` that teach the client how to route moods into anchor films:
+
+| Tool | Use it when the user asks... | Key parameters |
+|---|---|---|
+| `ingest_letterboxd_data` | "Load my Letterboxd / IMDb / Trakt history" or "add my friend Alex" | `username` **or** `local_zip_path` (`.zip`/`.csv`/`.json`), `profile="default"` |
+| `query_embedding_space` | "Recommend something like X", "pick from my watchlist", "what should we watch together?", "what's on Netflix US?" | `positive_anchor_movies`, `negative_anchor_movies`, `director`, `genre`, `year_min`/`year_max`, `runtime_max_minutes`, `watchlist_only`, `blend_with`, `watch_region`, `streaming_provider`, `live_discover` |
+| `record_rl_feedback` | "More like that", "not for me", or "I've already seen it" | `movie_id` (`film_id` from results), `feedback_type` (`accept` \| `reject_dislike` \| `reject_seen_it`) |
+| `get_watch_history` | "What did I watch recently?", "what did I rate highest?", "have I seen X?" | `limit=20` |
+| `get_index_info` | Check index size, metadata filter coverage, watchlist count, or loaded friend `profiles` | *(none)* |
+
+Also exposes prompts (`recommend`, `onboard`) and read-only resources (`reelith://index`, `reelith://history`, `reelith://films/{slug}`).
 
 ## How it works
 
 ```
-your mood
+your mood / group request
    │
    ▼
-client LLM (Claude, Cursor, ...)        ← semantic router, picks anchor films
+client LLM (Claude, Cursor, ...)        ← semantic router, turns vibes into anchor titles
    │  MCP over stdio
    ▼
 Python MCP server  ──────────────┐
    │                             │
    ▼                             ▼
 Rust/PyO3 vector engine      SQLite local state
-(cosine + Hilbert + Lehmer)  (history, policy, cache)
+(cosine + Hilbert + Lehmer)  (history, profiles, watchlists, policy, cache)
 ```
 
-- **Anchors → vector:** Positive and negative anchor films blend with your learned taste vector `s_t` (initialized from your rated/liked history).
-- **Search:** Cosine similarity across 159k films, then score-weighted sampling without replacement over the Hilbert-ordered top-*m* neighborhood (tunable temperature, collapses to greedy as τ → 0). Each pick carries engine-computed `because` (closest anchor) and `because_history` (closest 4★+/liked watch).
-- **Feedback:** `accept` and `reject_dislike` move `s_t` and decay temperature; `reject_seen_it` masks the film without shifting taste.
-
-## MCP surface
-
-| Tool | What it does |
-|---|---|
-| `ingest_letterboxd_data(username \| local_zip_path)` | Load history from a Letterboxd `.zip`, IMDb `.csv`, Trakt `.zip`/`.json`/`.csv`, or public Letterboxd username (pass one). |
-| `query_embedding_space(positive_anchor_movies, ...)` | Recommend films near anchor titles (or from your watchlist via `watchlist_only=True`), with optional negatives, `director`/`genre`/`year`/`runtime` filters, `because` attribution, and optional live TMDB `watch_region`/`streaming_provider`/`live_discover`. |
-| `record_rl_feedback(movie_id, feedback_type)` | `accept`, `reject_dislike`, or `reject_seen_it`. |
-| `get_watch_history(limit)` | Your logged watches and ratings, newest first. |
-| `get_index_info()` | Index size and per-field metadata coverage. |
-
-Also exposes prompts (`recommend`, `onboard`) and read-only resources (`reelith://index`, `reelith://history`, `reelith://films/{slug}`).
+- **Taste math:** Positive/negative anchor films blend with your taste vector `s_t` (initialized from rated/liked watches via asymmetric signed weights). Group queries (`blend_with`) re-rank around least-misery overlap across every participant's `s_i`.
+- **Search:** Exact cosine over 159k+ unit vectors in Rust, then temperature-controlled score-weighted sampling over the Hilbert-ordered top-*m* neighborhood (collapses to greedy as τ → 0).
+- **Feedback loop:** `accept` and `reject_dislike` shift `s_t` and cool exploration temperature; `reject_seen_it` masks the film without moving taste.
 
 ## Good to know
 
-- **Exports vs. username:** Local exports — Letterboxd `.zip` (diary, ratings, watched, likes, watchlist), IMDb `.csv` (ratings or watchlist), and Trakt `.zip`/`.json`/`.csv` — are the sanctioned, markup-proof path and resolve directly by `imdb_id`/`tmdb_id`. Passing a public Letterboxd `username` scrapes `/films/diary/`, `/films/ratings/`, and `/watchlist/` (which Letterboxd's terms restrict) and falls back to the 100-entry public RSS feed if blocked.
-- **Metadata in `data-v2`:** 159,093 films with `year` (99.9%), `runtime_minutes` (96%), `director` (95%), `genres` (96%), `cast` (89%), `imdb_id` (95%), and `tmdb_id` (100%). Weekly fold-in deltas (`delta.parquet`) append new releases into the frozen 64-d space without retraining SVD; upgrading from `data-v1` automatically rebinds existing watch history by slug.
-- **Unknown titles & optional live TMDB:** Films outside the index are bridged via live Letterboxd film pages (or TMDB if you set `TMDB_API_KEY`) or reported in `missing_anchors` — never invented. Setting `TMDB_API_KEY` also unlocks JustWatch streaming availability (`watch_region` / `streaming_provider`) and on-the-fly `live_discover=True` for brand-new releases.
-- **Overrides:** `REELITH_HOME`, `REELITH_ARTIFACT_DIR`, `REELITH_STATE_DB`, `REELITH_BUNDLE_URL`, `REELITH_DELTA_URL`, `REELITH_NO_BOOTSTRAP=1`, `REELITH_ENABLE_LIVE_FILM_PAGES=0`, `TMDB_API_KEY`.
+- **Exports vs. username:** Local exports — Letterboxd `.zip` (diary, ratings, watched, likes, watchlist), IMDb `.csv` (ratings or watchlist), and Trakt `.zip`/`.json`/`.csv` — are the sanctioned, markup-proof path. Passing a public Letterboxd `username` scrapes `/films/diary/`, `/films/ratings/`, and `/watchlist/` (which Letterboxd's terms restrict) and falls back to the 100-entry public RSS feed if blocked.
+- **Metadata & freshness:** `data-v2` covers 159,093 films with `year` (99.9%), `runtime_minutes` (96%), `director` (95%), `genres` (96%), `cast` (89%), `imdb_id` (95%), and `tmdb_id` (100%). Optional weekly `delta.parquet` refreshes append recent releases automatically; upgrading from `data-v1` rebinds existing history by slug.
+- **Unknown titles & optional TMDB:** Unindexed anchors are bridged via live Letterboxd film pages (or TMDB if `TMDB_API_KEY` is set) or returned honestly in `missing_anchors`. Setting `TMDB_API_KEY` also enables JustWatch streaming availability (`watch_region` / `streaming_provider`) and `live_discover=True`.
+- **Env overrides:** `REELITH_HOME`, `REELITH_ARTIFACT_DIR`, `REELITH_STATE_DB`, `REELITH_BUNDLE_URL`, `REELITH_DELTA_URL`, `REELITH_NO_BOOTSTRAP=1`, `REELITH_ENABLE_LIVE_FILM_PAGES=0`, `TMDB_API_KEY`.
 
 ## Develop
 
@@ -107,7 +117,7 @@ cargo test --offline                      # Rust engine tests
 uv run python examples/quickstart.py      # end-to-end demo on the toy fixture
 ```
 
-Dataset builds live in the optional `prep` group (`uv sync --group prep`) — see [docs/FULL-BUILD.md](docs/FULL-BUILD.md), [docs/OFFLINE-BUILD.md](docs/OFFLINE-BUILD.md), and [docs/QUALITY.md](docs/QUALITY.md).
+Dataset builds and weekly fold-in live in the optional `prep` group (`uv sync --group prep`) — see [docs/FULL-BUILD.md](docs/FULL-BUILD.md), [docs/OFFLINE-BUILD.md](docs/OFFLINE-BUILD.md), and [docs/QUALITY.md](docs/QUALITY.md).
 
 ## License
 
@@ -115,4 +125,4 @@ Code is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) — f
 
 The recommendation index is separate and not covered by any commercial code license: `data-v2` is derived from Titouan Mokrani's [Letterboxd 145M ratings dataset](https://huggingface.co/datasets/titouann/letterboxd-140M-movies-ratings-2026) ([CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)); `data-v1` (and the offline fallback rebuild) uses the [10M dataset](https://huggingface.co/datasets/titouann/letterboxd-10m-movies-ratings-2025) ([CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)).
 
-reelith is not affiliated with or endorsed by Letterboxd.
+reelith is not affiliated with or endorsed by Letterboxd, TMDB, or IMDb.

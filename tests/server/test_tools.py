@@ -176,6 +176,7 @@ def test_query_result_shape(client):
             "because",
             "because_history",
             "watch_providers",
+            "group_fit",
         }
         assert -1.0 <= r["score"] <= 1.0
         assert r["imdb_url"] == f"https://www.imdb.com/title/{r['imdb_id']}/"
@@ -184,6 +185,7 @@ def test_query_result_shape(client):
         assert -1.0 <= r["because"]["similarity"] <= 1.0
         assert r["because_history"] is None
         assert r["watch_providers"] is None
+        assert r["group_fit"] is None
     assert out["live_results"] == []
 
 
@@ -973,3 +975,173 @@ def test_query_live_discover_folds_unindexed_films(client):
     assert hit["because"]["title"] == "Toy Film 000"
     assert hit["watch_providers"]["flatrate"] == ["MUBI"]
     assert "film_id" not in hit
+
+
+def test_watch_together_blend_masks_union_scores_overlap_and_shared_watchlist(client):
+    art = client.ctx.artifact
+    # Default user loves cluster 0 (rows 0, 1); watchlist has rows 3, 4.
+    f0, f1, f3, f4 = art.films[0], art.films[1], art.films[3], art.films[4]
+    # Friend "alex" loves cluster 4 (rows 100, 101); watchlist has rows 4 (shared!), 103.
+    f100, f101, f103 = art.films[100], art.films[101], art.films[103]
+
+    my_zip = client.tmp_dir / "me.zip"
+    with zipfile.ZipFile(my_zip, "w") as arc:
+        arc.writestr(
+            "ratings.csv",
+            (
+                "Date,Name,Year,Letterboxd URI,Rating\n"
+                f"2024-01-01,{f0.title},{f0.year},https://letterboxd.com/film/{f0.slug}/,5.0\n"
+                f"2024-01-02,{f1.title},{f1.year},https://letterboxd.com/film/{f1.slug}/,4.5\n"
+            ).encode("utf-8-sig"),
+        )
+        arc.writestr(
+            "watchlist.csv",
+            (
+                "Date,Name,Year,Letterboxd URI\n"
+                f"2025-01-01,{f3.title},{f3.year},https://letterboxd.com/film/{f3.slug}/\n"
+                f"2025-01-02,{f4.title},{f4.year},https://letterboxd.com/film/{f4.slug}/\n"
+            ).encode("utf-8-sig"),
+        )
+
+    alex_ratings = client.tmp_dir / "alex_ratings.csv"
+    alex_ratings.write_text(
+        "Const,Your Rating,Date Rated,Title,Title Type,Year\n"
+        f"{f100.imdb_id},10,2024-03-01,{f100.title},Movie,{f100.year}\n"
+        f"{f101.imdb_id},9,2024-03-02,{f101.title},Movie,{f101.year}\n",
+        encoding="utf-8-sig",
+    )
+    alex_wl = client.tmp_dir / "alex_watchlist.csv"
+    alex_wl.write_text(
+        "Position,Const,Created,Title,Title Type,Year\n"
+        f"1,{f4.imdb_id},2025-01-05,{f4.title},Movie,{f4.year}\n"
+        f"2,{f103.imdb_id},2025-01-06,{f103.title},Movie,{f103.year}\n",
+        encoding="utf-8-sig",
+    )
+
+    async def go():
+        async with client as c:
+            await call(c, "ingest_letterboxd_data", local_zip_path=str(my_zip))
+            before_vec = client.ctx.policy.vector.copy()
+            r_alex = await call(
+                c, "ingest_letterboxd_data", local_zip_path=str(alex_ratings), profile="alex"
+            )
+            r_alex_wl = await call(
+                c, "ingest_letterboxd_data", local_zip_path=str(alex_wl), profile="alex"
+            )
+            after_vec = client.ctx.policy.vector.copy()
+            info = await call(c, "get_index_info")
+            # Blend without anchors!
+            blended = await call(c, "query_embedding_space", blend_with=["alex"], k=5, seed=7)
+            # Blend watchlist_only -> must pick shared film f4!
+            wl_shared = await call(
+                c,
+                "query_embedding_space",
+                blend_with=["alex"],
+                watchlist_only=True,
+                k=5,
+                seed=7,
+            )
+            unknown_err = await call_error(c, "query_embedding_space", blend_with=["nobody"])
+            return before_vec, after_vec, r_alex, r_alex_wl, info, blended, wl_shared, unknown_err
+
+    import numpy as np
+
+    before_vec, after_vec, r_alex, r_alex_wl, info, blended, wl_shared, unknown_err = run(go())
+    assert r_alex["policy_initialized"] is False and r_alex["new_events"] == 2
+    assert r_alex_wl["watchlist_count"] == 2
+    assert np.allclose(before_vec, after_vec)  # friend ingest never mutates your RL policy
+    assert info["profiles"] == ["alex"]
+    assert blended["mode"] == "blend" and len(blended["results"]) == 5
+    seen_union = {f0.film_id, f1.film_id, f100.film_id, f101.film_id}
+    assert not ({r["film_id"] for r in blended["results"]} & seen_union)
+    for r in blended["results"]:
+        assert set(r["group_fit"]) == {"default", "alex"}
+        assert r["group_fit"]["default"]["because"]["film_id"] in {f0.film_id, f1.film_id}
+        assert r["group_fit"]["alex"]["because"]["film_id"] in {f100.film_id, f101.film_id}
+    assert [r["film_id"] for r in wl_shared["results"]] == [f4.film_id]
+    assert "shared watchlist" in wl_shared["filter_note"]
+    assert "unknown profile" in unknown_err
+
+
+def test_watch_together_blend_supports_group_of_four(client):
+    art = client.ctx.artifact
+    # Four distinct clusters: rows 0 (default), 25 (alex), 50 (sam), 75 (maya).
+    picks = {
+        "default": art.films[0],
+        "alex": art.films[25],
+        "sam": art.films[50],
+        "maya": art.films[75],
+    }
+    shared_wl = art.films[10]
+
+    def write_imdb(name: str, film, wl_film=None) -> tuple[Path, Path | None]:
+        rp = client.tmp_dir / f"{name}_r.csv"
+        rp.write_text(
+            "Const,Your Rating,Date Rated,Title,Title Type,Year\n"
+            f"{film.imdb_id},10,2024-04-01,{film.title},Movie,{film.year}\n",
+            encoding="utf-8-sig",
+        )
+        if wl_film is None:
+            return rp, None
+        wp = client.tmp_dir / f"{name}_w.csv"
+        wp.write_text(
+            "Position,Const,Created,Title,Title Type,Year\n"
+            f"1,{wl_film.imdb_id},2025-01-01,{wl_film.title},Movie,{wl_film.year}\n",
+            encoding="utf-8-sig",
+        )
+        return rp, wp
+
+    me_r, me_w = write_imdb("me", picks["default"], shared_wl)
+    alex_r, alex_w = write_imdb("alex", picks["alex"], shared_wl)
+    sam_r, _ = write_imdb("sam", picks["sam"])
+    maya_json = client.tmp_dir / "maya.json"
+    maya_json.write_text(
+        json.dumps(
+            [
+                {
+                    "rated_at": "2024-05-01T12:00:00Z",
+                    "rating": 9,
+                    "type": "movie",
+                    "movie": {
+                        "title": picks["maya"].title,
+                        "year": picks["maya"].year,
+                        "ids": {"tmdb": picks["maya"].tmdb_id},
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    async def go():
+        async with client as c:
+            await call(c, "ingest_letterboxd_data", local_zip_path=str(me_r))
+            await call(c, "ingest_letterboxd_data", local_zip_path=str(me_w))
+            await call(c, "ingest_letterboxd_data", local_zip_path=str(alex_r), profile="alex")
+            await call(c, "ingest_letterboxd_data", local_zip_path=str(alex_w), profile="alex")
+            await call(c, "ingest_letterboxd_data", local_zip_path=str(sam_r), profile="sam")
+            await call(c, "ingest_letterboxd_data", local_zip_path=str(maya_json), profile="maya")
+            info = await call(c, "get_index_info")
+            blended = await call(
+                c, "query_embedding_space", blend_with=["alex", "sam", "maya"], k=5, seed=7
+            )
+            wl = await call(
+                c,
+                "query_embedding_space",
+                blend_with=["alex", "sam", "maya"],
+                watchlist_only=True,
+                k=5,
+                seed=7,
+            )
+            return info, blended, wl
+
+    info, blended, wl = run(go())
+    assert info["profiles"] == ["alex", "maya", "sam"]
+    assert blended["mode"] == "blend" and len(blended["results"]) == 5
+    seen_all_four = {f.film_id for f in picks.values()}
+    assert not ({r["film_id"] for r in blended["results"]} & seen_all_four)
+    for r in blended["results"]:
+        assert set(r["group_fit"]) == {"default", "alex", "sam", "maya"}
+        for name, film in picks.items():
+            assert r["group_fit"][name]["because"]["film_id"] == film.film_id
+    assert [r["film_id"] for r in wl["results"]] == [shared_wl.film_id]

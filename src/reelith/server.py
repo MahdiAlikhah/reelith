@@ -27,8 +27,15 @@ from reelith.ingest import rss as rss_mod
 from reelith.ingest import scraper as scraper_mod
 from reelith.oov import MissingAnchorError
 from reelith.prompts import SYSTEM_PROMPT
-from reelith.rl import FeedbackType, history_weights
-from reelith.state import FeedbackEvent
+from reelith.rl import (
+    ALPHA_DEFAULT,
+    NEGATIVE_WEIGHT,
+    FeedbackType,
+    compute_history_vector,
+    history_weights,
+    least_misery_score,
+)
+from reelith.state import DEFAULT_PROFILE, FeedbackEvent, normalize_profile
 
 DEFAULT_K = 10
 REGION_SIZE = 50  # the sampler draws from the top-N by score
@@ -65,6 +72,11 @@ class Attribution(TypedDict):
     similarity: float
 
 
+class ProfileFit(TypedDict):
+    score: float
+    because: Attribution | None
+
+
 class WatchProviders(TypedDict):
     region: str
     flatrate: list[str]
@@ -89,6 +101,7 @@ class Recommendation(TypedDict):
     because: Attribution | None
     because_history: Attribution | None
     watch_providers: WatchProviders | None
+    group_fit: dict[str, ProfileFit] | None
 
 
 class LiveRecommendation(TypedDict):
@@ -146,6 +159,7 @@ class IndexInfo(TypedDict):
     source: str | None
     watched_in_history: int
     watchlist_count: int
+    profiles: list[str]
     filter_coverage: dict[str, int]
 
 
@@ -311,12 +325,17 @@ def _register(server: MCPServer) -> None:
         username: str | None = None,
         local_zip_path: str | None = None,
         max_pages: int = 100,
+        profile: str = DEFAULT_PROFILE,
     ) -> IngestResult:
-        """Load the user's film history from a Letterboxd profile or a local export file.
+        """Load film history from a Letterboxd profile or a local export file.
 
         Pass exactly one of `username` (public Letterboxd profile) or `local_zip_path`
         (a local Letterboxd `.zip`, IMDb `.csv` ratings/watchlist, or Trakt
         `.zip`/`.json`/`.csv` export — auto-detected).
+
+        Pass `profile` (e.g. `"alex"`) to store a friend or partner's history
+        separately for Watch-Together queries (`blend_with=["alex"]`) without
+        touching your own `"default"` taste vector.
 
         `truncated` is true when the profile pages could not be read and only the
         public RSS feed answered. That feed holds at most 100 entries, so the
@@ -327,13 +346,19 @@ def _register(server: MCPServer) -> None:
                 "pass exactly one of username or local_zip_path "
                 f"(got username={username!r}, local_zip_path={local_zip_path!r})"
             )
+        try:
+            prof = normalize_profile(profile)
+        except ValueError as e:
+            raise ToolError(str(e)) from None
+
         ctx = _ctx()
+        target_state = ctx.state.for_profile(prof)
 
         if local_zip_path:
             result = await asyncio.to_thread(
                 exports_mod.ingest_from_path,
                 Path(local_zip_path),
-                state=ctx.state,
+                state=target_state,
                 artifact=ctx.artifact,
             )
             truncated = False
@@ -343,18 +368,18 @@ def _register(server: MCPServer) -> None:
             try:
                 result = await scraper_mod.ingest_from_username(
                     username,
-                    state=ctx.state,
+                    state=target_state,
                     artifact=ctx.artifact,
                     max_pages=max_pages,
                 )
                 truncated = False
             except Exception:
                 result = await rss_mod.ingest_from_rss(
-                    username, state=ctx.state, artifact=ctx.artifact
+                    username, state=target_state, artifact=ctx.artifact
                 )
                 truncated = True
 
-        initialized = _initialize_policy(ctx, result)
+        initialized = _initialize_policy(ctx, result) if prof == DEFAULT_PROFILE else False
         return {
             "source": result.source,
             "total_events": result.counts.total,
@@ -362,7 +387,7 @@ def _register(server: MCPServer) -> None:
             "truncated": truncated,
             "unresolved": _unresolved_payload(ctx, result.unresolved),
             "policy_initialized": initialized,
-            "watchlist_count": len(ctx.state.watchlist_film_ids()),
+            "watchlist_count": len(ctx.state.watchlist_film_ids(prof)),
         }
 
     @server.tool(
@@ -382,6 +407,7 @@ def _register(server: MCPServer) -> None:
         runtime_max_minutes: int | None = None,
         include_watched: bool = False,
         watchlist_only: bool = False,
+        blend_with: list[str] | None = None,
         watch_region: str | None = None,
         streaming_provider: str | None = None,
         live_discover: bool = False,
@@ -394,6 +420,12 @@ def _register(server: MCPServer) -> None:
 
         Set `watchlist_only=True` to pick strictly from the user's ingested
         watchlist (anchors may be omitted to rank by taste `s_t`).
+
+        Set `blend_with=["alex"]` (or multiple profiles loaded via
+        `ingest_letterboxd_data(..., profile=...)`) for Watch-Together picks:
+        excludes the union of everyone's watched films, scores candidates by
+        least-misery overlap (`0.5*mean + 0.5*min`), and reports per-person
+        `group_fit` (anchors optional).
 
         Optional live TMDB enrichments (require `TMDB_API_KEY`; no-op offline):
         - `watch_region` (e.g. `"US"`, `"GB"`): attach streaming/rent/buy availability.
@@ -408,7 +440,8 @@ def _register(server: MCPServer) -> None:
         ctx = _ctx()
         positives = positive_anchor_movies or []
         negatives = negative_anchor_movies or []
-        if not positives and not watchlist_only:
+        blend_profiles = _resolve_blend_profiles(ctx, blend_with)
+        if not positives and not watchlist_only and not blend_profiles:
             raise ToolError("positive_anchor_movies must contain at least one title")
         if k <= 0:
             raise ToolError(f"k must be positive, got {k}")
@@ -444,9 +477,31 @@ def _register(server: MCPServer) -> None:
                 "filter_note": "",
             }
 
-        query = ctx.policy.build_query(
-            pos_rows, neg_rows, ctx.engine, pos_vecs=pos_vecs, neg_vecs=neg_vecs
-        )
+        taste_pairs: list[tuple[str, np.ndarray]] = []
+        anchor_vec: np.ndarray | None = None
+        if blend_profiles:
+            taste_pairs = _blend_taste_vectors(ctx, blend_profiles)
+            anchor_vec = _anchor_vector(ctx, pos_rows, neg_rows, pos_vecs, neg_vecs)
+            if taste_pairs:
+                group_centroid = np.mean([v for _, v in taste_pairs], axis=0)
+                gnorm = float(np.linalg.norm(group_centroid))
+                if gnorm > 0:
+                    group_centroid = group_centroid / gnorm
+                if anchor_vec is not None:
+                    blended = ALPHA_DEFAULT * anchor_vec + (1.0 - ALPHA_DEFAULT) * group_centroid
+                    bnorm = float(np.linalg.norm(blended))
+                    query = (blended / bnorm if bnorm > 0 else blended).astype(np.float32).tolist()
+                else:
+                    query = group_centroid.astype(np.float32).tolist()
+            else:
+                query = ctx.policy.build_query(
+                    pos_rows, neg_rows, ctx.engine, pos_vecs=pos_vecs, neg_vecs=neg_vecs
+                )
+        else:
+            query = ctx.policy.build_query(
+                pos_rows, neg_rows, ctx.engine, pos_vecs=pos_vecs, neg_vecs=neg_vecs
+            )
+
         anchor_pool = _pack_candidates(pos_anchors)
         history_pool = _pack_candidates(_liked_history_candidates(ctx))
 
@@ -521,7 +576,12 @@ def _register(server: MCPServer) -> None:
                 }
 
         if watchlist_only:
-            wl_ids = ctx.state.watchlist_film_ids()
+            if blend_profiles:
+                wl_ids, wl_note = _group_watchlist_ids(ctx, blend_profiles)
+                if wl_note:
+                    notes.append(wl_note)
+            else:
+                wl_ids = ctx.state.watchlist_film_ids()
             if not wl_ids:
                 notes.append(
                     "no watchlist loaded; ingest a Letterboxd, IMDb, or Trakt export "
@@ -554,7 +614,9 @@ def _register(server: MCPServer) -> None:
         exclude = {*pos_rows, *neg_rows}
         if not include_watched:
             # State stores film ids; the engine works in row indices.
-            watched = ctx.state.watched_film_ids()
+            watched: set[int] = set()
+            for prof in blend_profiles or [DEFAULT_PROFILE]:
+                watched.update(ctx.state.watched_film_ids(prof))
             exclude.update(f.row for f in ctx.artifact.films if f.film_id in watched)
 
         pool = set(restrict) if restrict is not None else None
@@ -572,7 +634,12 @@ def _register(server: MCPServer) -> None:
                 "filter_note": "; ".join(notes),
             }
 
-        fetch_k = min(max(k * 4, 25), available) if provider_needle else k
+        if taste_pairs:
+            fetch_k = min(max(REGION_SIZE, k * 5), available)
+        elif provider_needle:
+            fetch_k = min(max(k * 4, 25), available)
+        else:
+            fetch_k = k
         effective_region = max(REGION_SIZE, fetch_k)
         result = await asyncio.to_thread(
             ctx.engine.query,
@@ -589,10 +656,34 @@ def _register(server: MCPServer) -> None:
 
         # The engine returns draw order (Hilbert sequence), which is what the
         # sampler means; a reader expects best-first, so sort for presentation.
-        ranked = sorted(
-            zip(result.rows, result.scores, strict=True),
-            key=lambda pair: -pair[1],
-        )
+        group_fit_by_row: dict[int, dict[str, ProfileFit]] = {}
+        if taste_pairs and result.rows:
+            cand_rows = list(result.rows)
+            cand_vecs = ctx.artifact.matrix[cand_rows]
+            combined, per_person = least_misery_score(
+                cand_vecs, [v for _, v in taste_pairs], anchor_vec=anchor_vec
+            )
+            profile_pools = {
+                p: _pack_candidates(_liked_history_candidates(ctx, p)) for p, _ in taste_pairs
+            }
+            order = np.argsort(-combined)
+            ranked = [(cand_rows[int(i)], float(combined[int(i)])) for i in order]
+            for i in order:
+                idx = int(i)
+                r = cand_rows[idx]
+                vec = ctx.artifact.matrix[r]
+                group_fit_by_row[r] = {
+                    p: {
+                        "score": round(float(per_person[idx, j]), 4),
+                        "because": _best_match(vec, profile_pools[p]),
+                    }
+                    for j, (p, _) in enumerate(taste_pairs)
+                }
+        else:
+            ranked = sorted(
+                zip(result.rows, result.scores, strict=True),
+                key=lambda pair: -pair[1],
+            )
 
         providers_by_row: dict[int, WatchProviders | None] = {}
         if region and ctx.tmdb is not None and ctx.tmdb.has_key:
@@ -608,6 +699,8 @@ def _register(server: MCPServer) -> None:
                 notes.append(
                     f"no top recommendations are streaming on {streaming_provider} in {region}"
                 )
+        else:
+            ranked = ranked[:k]
 
         return {
             "results": [
@@ -626,13 +719,14 @@ def _register(server: MCPServer) -> None:
                     "because": _best_match(ctx.artifact.matrix[row], anchor_pool),
                     "because_history": _best_match(ctx.artifact.matrix[row], history_pool),
                     "watch_providers": providers_by_row.get(row),
+                    "group_fit": group_fit_by_row.get(row) if taste_pairs else None,
                 }
                 for row, score in ranked
             ],
             "live_results": live_results,
             "missing_anchors": missing[:MAX_MISSING_REPORTED],
             "region_size": min(effective_region, available),
-            "mode": "sample",
+            "mode": "blend" if taste_pairs else "sample",
             "filter_note": "; ".join(notes),
         }
 
@@ -735,6 +829,7 @@ def _register(server: MCPServer) -> None:
             "source": meta.get("source") or meta.get("dataset"),
             "watched_in_history": len(ctx.state.watched_film_ids()),
             "watchlist_count": len(ctx.state.watchlist_film_ids()),
+            "profiles": ctx.state.list_profiles(),
             "filter_coverage": {
                 "year": sum(1 for f in films if f.year is not None),
                 "runtime_minutes": sum(1 for f in films if f.runtime_minutes is not None),
@@ -941,16 +1036,104 @@ def _resolve_titles(ctx: Context, titles: list[str]):
     return rows, vecs, missing, anchors
 
 
-def _liked_history_candidates(ctx: Context) -> list[tuple[str, int | None, np.ndarray]]:
-    """Resolved 4★+ or liked films from the user's history for `because_history`."""
+def _liked_history_candidates(
+    ctx: Context, profile: str = DEFAULT_PROFILE
+) -> list[tuple[str, int | None, np.ndarray]]:
+    """Resolved 4★+ or liked films from `profile`'s history for attribution."""
     out: list[tuple[str, int | None, np.ndarray]] = []
-    for event in ctx.state.rated_history():
+    for event in ctx.state.rated_history(profile):
         if not event["liked"] and (event["rating"] is None or event["rating"] < 4.0):
             continue
         film = ctx.artifact.by_film_id(event["film_id"])
         if film is not None:
             out.append((film.title, film.film_id, ctx.artifact.matrix[film.row]))
     return out
+
+
+def _resolve_blend_profiles(ctx: Context, blend_with: list[str] | None) -> list[str]:
+    """Validate `blend_with` and include `'default'` when the primary user has state."""
+    if not blend_with:
+        return []
+    known = set(ctx.state.list_profiles())
+    requested: list[str] = []
+    for raw in blend_with:
+        try:
+            name = normalize_profile(raw)
+        except ValueError as e:
+            raise ToolError(str(e)) from None
+        if name != DEFAULT_PROFILE and name not in known:
+            raise ToolError(
+                f"unknown profile {name!r}; ingest it first with "
+                f"ingest_letterboxd_data(..., profile={name!r})"
+            )
+        if name not in requested:
+            requested.append(name)
+
+    has_default = bool(
+        ctx.state.watched_film_ids()
+        or ctx.state.watchlist_film_ids()
+        or ctx.policy.update_count > 0
+    )
+    if has_default and DEFAULT_PROFILE not in requested:
+        return [DEFAULT_PROFILE, *requested]
+    return requested
+
+
+def _blend_taste_vectors(ctx: Context, profiles: list[str]) -> list[tuple[str, np.ndarray]]:
+    """Return `(profile_name, unit_taste_vec)` for every participant with history/policy."""
+    out: list[tuple[str, np.ndarray]] = []
+    for prof in profiles:
+        if prof == DEFAULT_PROFILE:
+            if ctx.state.watched_film_ids() or ctx.policy.update_count > 0:
+                out.append((prof, ctx.policy.vector))
+            continue
+        rows, ratings, liked = [], [], []
+        for event in ctx.state.rated_history(prof):
+            film = ctx.artifact.by_film_id(event["film_id"])
+            if film is None:
+                continue
+            rows.append(film.row)
+            ratings.append(event["rating"])
+            liked.append(event["liked"])
+        if rows:
+            out.append(
+                (prof, compute_history_vector(rows, ctx.engine, history_weights(ratings, liked)))
+            )
+    return out
+
+
+def _anchor_vector(
+    ctx: Context,
+    pos_rows: list[int],
+    neg_rows: list[int],
+    pos_vecs: list[list[float]],
+    neg_vecs: list[list[float]],
+) -> np.ndarray | None:
+    pos_parts = [np.asarray(v, dtype=np.float64) for v in pos_vecs]
+    neg_parts = [np.asarray(v, dtype=np.float64) for v in neg_vecs]
+    if pos_rows:
+        pos_parts.append(np.asarray(ctx.engine.centroid(pos_rows, None), dtype=np.float64))
+    if neg_rows:
+        neg_parts.append(np.asarray(ctx.engine.centroid(neg_rows, None), dtype=np.float64))
+    if not pos_parts and not neg_parts:
+        return None
+    merged = np.sum([*pos_parts, *(-NEGATIVE_WEIGHT * v for v in neg_parts)], axis=0)
+    norm = float(np.linalg.norm(merged))
+    return merged / norm if norm > 0 else None
+
+
+def _group_watchlist_ids(ctx: Context, profiles: list[str]) -> tuple[set[int], str]:
+    """Prefer films on >=2 participants' watchlists; fall back to the union."""
+    counts: dict[int, int] = {}
+    for prof in profiles:
+        for fid in ctx.state.watchlist_film_ids(prof):
+            counts[fid] = counts.get(fid, 0) + 1
+    if not counts:
+        return set(), ""
+    shared = {fid for fid, n in counts.items() if n >= 2}
+    if shared:
+        return shared, f"shared watchlist picks ({len(shared)} in common)"
+    return set(counts), ""
 
 
 def _pack_candidates(

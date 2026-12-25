@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import threading
 from collections.abc import Iterable
@@ -11,6 +12,20 @@ from pathlib import Path
 import numpy as np
 
 SCHEMA_VERSION = 1
+DEFAULT_PROFILE = "default"
+PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def normalize_profile(name: str | None) -> str:
+    """Validate and normalize a profile name (`None`/blank -> `'default'`)."""
+    cleaned = (name or "").strip().lower()
+    if not cleaned or cleaned == DEFAULT_PROFILE:
+        return DEFAULT_PROFILE
+    if not PROFILE_RE.match(cleaned):
+        raise ValueError(
+            f"invalid profile name {name!r}; use 1-64 letters, digits, hyphens, or underscores"
+        )
+    return cleaned
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL);
@@ -75,6 +90,33 @@ CREATE TABLE IF NOT EXISTS watchlist_item(
   ingested_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS ix_watchlist_film ON watchlist_item(film_id);
+CREATE TABLE IF NOT EXISTS profile_watch(
+  profile TEXT NOT NULL,
+  film_id INTEGER,
+  slug TEXT NOT NULL,
+  title TEXT NOT NULL,
+  year INTEGER,
+  watched_date TEXT,
+  rating REAL,
+  liked INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL,
+  ingested_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_profile_watch
+  ON profile_watch(profile, slug, ifnull(watched_date,''), ifnull(rating,-1));
+CREATE INDEX IF NOT EXISTS ix_profile_watch_film ON profile_watch(profile, film_id);
+CREATE TABLE IF NOT EXISTS profile_watchlist(
+  profile TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  film_id INTEGER,
+  title TEXT NOT NULL,
+  year INTEGER,
+  added_date TEXT,
+  source TEXT NOT NULL,
+  ingested_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (profile, slug)
+);
+CREATE INDEX IF NOT EXISTS ix_profile_watchlist_film ON profile_watchlist(profile, film_id);
 """
 
 
@@ -161,72 +203,151 @@ class StateStore:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def upsert_watch_events(self, events: Iterable[WatchEvent]) -> IngestCounts:
+    def for_profile(self, profile: str | None = None):
+        """Return a state handle scoped to `profile` (default returns `self`)."""
+        prof = normalize_profile(profile)
+        return self if prof == DEFAULT_PROFILE else _ProfileStateView(self, prof)
+
+    def list_profiles(self) -> list[str]:
+        """Sorted names of stored friend/partner profiles (excluding `'default'`)."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT profile FROM profile_watch
+                UNION
+                SELECT DISTINCT profile FROM profile_watchlist
+                ORDER BY profile
+                """
+            ).fetchall()
+        return [str(r["profile"]) for r in rows]
+
+    def upsert_watch_events(
+        self, events: Iterable[WatchEvent], *, profile: str = DEFAULT_PROFILE
+    ) -> IngestCounts:
         """Insert watch events; duplicates (same slug/date/rating) are no-ops.
 
         Idempotent by design: re-ingesting the same archive must never rewrite
         or rebuild the database (the legacy prototype wiped RL state here).
         """
+        prof = normalize_profile(profile)
         total = new = 0
         with self._lock:
             cur = self._conn.cursor()
             for ev in events:
                 total += 1
-                cur.execute(
-                    """
-                    INSERT INTO watch_event
-                      (film_id, slug, title, year, watched_date, rating, liked, source)
-                    VALUES (?,?,?,?,?,?,?,?)
-                    ON CONFLICT(slug, ifnull(watched_date,''), ifnull(rating,-1)) DO NOTHING
-                    """,
-                    (
-                        ev.film_id,
-                        ev.slug,
-                        ev.title,
-                        ev.year,
-                        ev.watched_date,
-                        ev.rating,
-                        int(ev.liked),
-                        ev.source,
-                    ),
-                )
+                if prof == DEFAULT_PROFILE:
+                    cur.execute(
+                        """
+                        INSERT INTO watch_event
+                          (film_id, slug, title, year, watched_date, rating, liked, source)
+                        VALUES (?,?,?,?,?,?,?,?)
+                        ON CONFLICT(slug, ifnull(watched_date,''), ifnull(rating,-1)) DO NOTHING
+                        """,
+                        (
+                            ev.film_id,
+                            ev.slug,
+                            ev.title,
+                            ev.year,
+                            ev.watched_date,
+                            ev.rating,
+                            int(ev.liked),
+                            ev.source,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO profile_watch
+                          (profile, film_id, slug, title, year, watched_date, rating, liked, source)
+                        VALUES (?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(profile, slug, ifnull(watched_date,''), ifnull(rating,-1))
+                        DO NOTHING
+                        """,
+                        (
+                            prof,
+                            ev.film_id,
+                            ev.slug,
+                            ev.title,
+                            ev.year,
+                            ev.watched_date,
+                            ev.rating,
+                            int(ev.liked),
+                            ev.source,
+                        ),
+                    )
                 new += cur.rowcount
             self._conn.commit()
         return IngestCounts(total=total, new=new, updated=total - new)
 
-    def watched_film_ids(self) -> set[int]:
-        """Resolved film ids the user has seen — the hard-negative mask."""
+    def watched_film_ids(self, profile: str = DEFAULT_PROFILE) -> set[int]:
+        """Resolved film ids the profile has seen — the hard-negative mask."""
+        prof = normalize_profile(profile)
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT DISTINCT film_id FROM watch_event WHERE film_id IS NOT NULL"
-            ).fetchall()
+            if prof == DEFAULT_PROFILE:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT film_id FROM watch_event WHERE film_id IS NOT NULL"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT film_id FROM profile_watch "
+                    "WHERE profile = ? AND film_id IS NOT NULL",
+                    (prof,),
+                ).fetchall()
         return {int(r["film_id"]) for r in rows}
 
-    def replace_watchlist(self, items: Iterable[WatchlistItem]) -> int:
+    def replace_watchlist(
+        self, items: Iterable[WatchlistItem], *, profile: str = DEFAULT_PROFILE
+    ) -> int:
         """Replace the stored watchlist snapshot in one transaction; return row count."""
-        rows = [
-            (it.slug, it.film_id, it.title, it.year, it.added_date, it.source) for it in items
-        ]
+        prof = normalize_profile(profile)
         with self._lock:
-            self._conn.execute("DELETE FROM watchlist_item")
-            if rows:
-                self._conn.executemany(
-                    """
-                    INSERT OR REPLACE INTO watchlist_item
-                      (slug, film_id, title, year, added_date, source)
-                    VALUES (?,?,?,?,?,?)
-                    """,
-                    rows,
-                )
+            if prof == DEFAULT_PROFILE:
+                rows = [
+                    (it.slug, it.film_id, it.title, it.year, it.added_date, it.source)
+                    for it in items
+                ]
+                self._conn.execute("DELETE FROM watchlist_item")
+                if rows:
+                    self._conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO watchlist_item
+                          (slug, film_id, title, year, added_date, source)
+                        VALUES (?,?,?,?,?,?)
+                        """,
+                        rows,
+                    )
+            else:
+                rows = [
+                    (prof, it.slug, it.film_id, it.title, it.year, it.added_date, it.source)
+                    for it in items
+                ]
+                self._conn.execute("DELETE FROM profile_watchlist WHERE profile = ?", (prof,))
+                if rows:
+                    self._conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO profile_watchlist
+                          (profile, slug, film_id, title, year, added_date, source)
+                        VALUES (?,?,?,?,?,?,?)
+                        """,
+                        rows,
+                    )
             self._conn.commit()
         return len(rows)
 
-    def watchlist_film_ids(self) -> set[int]:
-        """Resolved film ids currently on the user's watchlist."""
+    def watchlist_film_ids(self, profile: str = DEFAULT_PROFILE) -> set[int]:
+        """Resolved film ids currently on the profile's watchlist."""
+        prof = normalize_profile(profile)
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT DISTINCT film_id FROM watchlist_item WHERE film_id IS NOT NULL"
-            ).fetchall()
+            if prof == DEFAULT_PROFILE:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT film_id FROM watchlist_item WHERE film_id IS NOT NULL"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT film_id FROM profile_watchlist "
+                    "WHERE profile = ? AND film_id IS NOT NULL",
+                    (prof,),
+                ).fetchall()
         return {int(r["film_id"]) for r in rows}
 
     def rebind_film_ids(self, artifact) -> tuple[int, int]:
@@ -238,7 +359,7 @@ class StateStore:
         rebound = unresolved = 0
         with self._lock:
             changed = False
-            for table in ("watch_event", "watchlist_item"):
+            for table in ("watch_event", "watchlist_item", "profile_watch", "profile_watchlist"):
                 rows = self._conn.execute(f"SELECT DISTINCT slug, film_id FROM {table}").fetchall()
                 updates: list[tuple[int | None, str]] = []
                 for r in rows:
@@ -260,26 +381,43 @@ class StateStore:
                 self._conn.commit()
         return rebound, unresolved
 
-    def rated_history(self) -> list[dict]:
+    def rated_history(self, profile: str = DEFAULT_PROFILE) -> list[dict]:
         """Every resolved watch with its rating and like flag, newest first.
 
         One row per film: a rewatch that added a rating must not give the film
         two votes in the S0 centroid, so the most recent rating wins.
         """
+        prof = normalize_profile(profile)
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT film_id, rating, liked, watched_date
-                FROM watch_event w
-                WHERE film_id IS NOT NULL
-                  AND rowid = (
-                    SELECT rowid FROM watch_event
-                    WHERE film_id = w.film_id AND film_id IS NOT NULL
-                    ORDER BY watched_date IS NULL, watched_date DESC, rowid DESC
-                    LIMIT 1
-                  )
-                """
-            ).fetchall()
+            if prof == DEFAULT_PROFILE:
+                rows = self._conn.execute(
+                    """
+                    SELECT film_id, rating, liked, watched_date
+                    FROM watch_event w
+                    WHERE film_id IS NOT NULL
+                      AND rowid = (
+                        SELECT rowid FROM watch_event
+                        WHERE film_id = w.film_id AND film_id IS NOT NULL
+                        ORDER BY watched_date IS NULL, watched_date DESC, rowid DESC
+                        LIMIT 1
+                      )
+                    """
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT film_id, rating, liked, watched_date
+                    FROM profile_watch w
+                    WHERE profile = ? AND film_id IS NOT NULL
+                      AND rowid = (
+                        SELECT rowid FROM profile_watch
+                        WHERE profile = ? AND film_id = w.film_id AND film_id IS NOT NULL
+                        ORDER BY watched_date IS NULL, watched_date DESC, rowid DESC
+                        LIMIT 1
+                      )
+                    """,
+                    (prof, prof),
+                ).fetchall()
         return [
             {
                 "film_id": int(r["film_id"]),
@@ -472,3 +610,25 @@ class StateStore:
                 (key, payload),
             )
             self._conn.commit()
+
+
+class _ProfileStateView:
+    """Routes ingest calls to a named friend/partner profile without changing parsers."""
+
+    def __init__(self, store: StateStore, profile: str) -> None:
+        self._store = store
+        self.profile = profile
+
+    def upsert_watch_events(self, events: Iterable[WatchEvent]) -> IngestCounts:
+        return self._store.upsert_watch_events(events, profile=self.profile)
+
+    def replace_watchlist(self, items: Iterable[WatchlistItem]) -> int:
+        return self._store.replace_watchlist(items, profile=self.profile)
+
+    def record_unresolved(self, slug: str, title: str, year: int | None) -> None:
+        self._store.record_unresolved(slug, title, year)
+
+    def record_ingest_run(
+        self, source: str, params: dict[str, object], counts: IngestCounts
+    ) -> None:
+        self._store.record_ingest_run(source, {**params, "profile": self.profile}, counts)

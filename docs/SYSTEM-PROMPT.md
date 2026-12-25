@@ -64,9 +64,12 @@ the index does not know are still listed, with a null `film_id`.
 
 `get_index_info` reports how many films carry `year`, `director`,
 `runtime_minutes`, `genres`, `cast`, `imdb_id`, and `tmdb_id`, plus
-`watchlist_count`. Pass `watchlist_only=True` to pick strictly from the user's
-ingested watchlist (with or without mood anchors). When `TMDB_API_KEY` is
-configured, pass `watch_region` / `streaming_provider` for streaming
+`watchlist_count` and loaded friend `profiles`. Pass `watchlist_only=True` to
+pick strictly from the ingested watchlist (with or without mood anchors). For
+Watch-Together movie nights, load each friend once via
+`ingest_letterboxd_data(..., profile="name")`, then pass `blend_with=["name"]`
+to `query_embedding_space` and quote `group_fit` per person. When `TMDB_API_KEY`
+is configured, pass `watch_region` / `streaming_provider` for streaming
 availability or `live_discover=True` for brand-new unindexed releases
 (`live_results` — do not pass `live_results` to `record_rl_feedback`). Show
 metadata fields, `watch_providers`, and `imdb_url` when present on results, and

@@ -140,3 +140,33 @@ def test_watchlist_replaces_and_rebinds_by_slug(store):
 
     store.rebind_film_ids(StubArt())
     assert store.watchlist_film_ids() == {777}
+
+
+def test_named_profiles_are_isolated_and_rebind(store):
+    import pytest
+
+    from reelith.state import WatchEvent, WatchlistItem, normalize_profile
+
+    store.upsert_watch_events([WatchEvent(film_id=1, slug="mine", title="Mine", rating=5.0)])
+    alex = store.for_profile("Alex")
+    alex.upsert_watch_events([WatchEvent(film_id=2, slug="theirs", title="Theirs", rating=4.5)])
+    alex.replace_watchlist([WatchlistItem(film_id=3, slug="shared", title="Shared")])
+
+    assert store.list_profiles() == ["alex"]
+    assert store.watched_film_ids() == {1}
+    assert store.watched_film_ids("alex") == {2}
+    assert store.watchlist_film_ids() == set()
+    assert store.watchlist_film_ids("alex") == {3}
+    assert [r["film_id"] for r in store.rated_history("alex")] == [2]
+
+    class StubArt:
+        def by_slug(self, slug):
+            mapping = {"mine": 101, "theirs": 202, "shared": 303}
+            return type("F", (), {"film_id": mapping[slug]})() if slug in mapping else None
+
+    store.rebind_film_ids(StubArt())
+    assert store.watched_film_ids("alex") == {202}
+    assert store.watchlist_film_ids("alex") == {303}
+
+    with pytest.raises(ValueError, match="invalid profile"):
+        normalize_profile("bad name!")

@@ -91,28 +91,8 @@ class Policy:
         return self._updates
 
     def initialize_from_history(self, rows, engine, weights=None) -> None:
-        """S₀ from the watch history; flat centroid when nothing is rated.
-
-        Spec §4: unrated+unliked history uses an unweighted (flat) geometric
-        centroid. A mixed history weights each row: rating if rated, 4.0 if
-        liked-only, else 1.0.
-        """
-        rows = list(rows)
-        if not rows:
-            raise ValueError("cannot initialize from an empty history")
-        if weights is None:
-            weights = [UNRATED_WEIGHT] * len(rows)
-        if len(weights) != len(rows):
-            raise ValueError(f"{len(weights)} weights for {len(rows)} rows")
-
-        try:
-            computed = (
-                engine.centroid(rows, None) if _is_flat(weights) else engine.centroid(rows, weights)
-            )
-        except ValueError:
-            # Signed weights cancelled to zero; fall back to flat centroid.
-            computed = engine.centroid(rows, None)
-        self._s = _unit(np.asarray(computed, dtype=np.float64))
+        """S₀ from the watch history; flat centroid when nothing is rated."""
+        self._s = compute_history_vector(rows, engine, weights)
         self._persist()
 
     def build_query(
@@ -195,6 +175,47 @@ class Policy:
 
 def _is_flat(weights) -> bool:
     return all(w == UNRATED_WEIGHT for w in weights)
+
+
+def compute_history_vector(rows, engine, weights=None) -> np.ndarray:
+    """Compute a unit-normalized taste vector S₀ from history rows and optional signed weights."""
+    rows = list(rows)
+    if not rows:
+        raise ValueError("cannot initialize from an empty history")
+    if weights is None:
+        weights = [UNRATED_WEIGHT] * len(rows)
+    if len(weights) != len(rows):
+        raise ValueError(f"{len(weights)} weights for {len(rows)} rows")
+    try:
+        computed = (
+            engine.centroid(rows, None) if _is_flat(weights) else engine.centroid(rows, weights)
+        )
+    except ValueError:
+        computed = engine.centroid(rows, None)
+    return _unit(np.asarray(computed, dtype=np.float64))
+
+
+def least_misery_score(
+    candidate_vecs: np.ndarray,
+    profile_vecs: list[np.ndarray],
+    anchor_vec: np.ndarray | None = None,
+    alpha: float = ALPHA_DEFAULT,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Score candidates for a group: `0.5 * mean(s_i·v) + 0.5 * min(s_i·v)`, optionally with mood.
+
+    Returns `(combined_scores, per_person_scores)` where `per_person_scores` has shape
+    `(n_candidates, n_profiles)`.
+    """
+    cands = np.asarray(candidate_vecs, dtype=np.float64)
+    pmat = np.asarray([_unit(np.asarray(v, dtype=np.float64)) for v in profile_vecs])
+    per_person = cands @ pmat.T
+    group_taste = 0.5 * per_person.mean(axis=1) + 0.5 * per_person.min(axis=1)
+    if anchor_vec is not None:
+        anc = _unit(np.asarray(anchor_vec, dtype=np.float64))
+        combined = alpha * (cands @ anc) + (1.0 - alpha) * group_taste
+    else:
+        combined = group_taste
+    return combined, per_person
 
 
 def history_weights(ratings: list[float | None], liked: list[bool]) -> list[float]:
