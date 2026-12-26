@@ -75,6 +75,7 @@ def test_lists_exactly_the_expected_tools(client):
 
     assert run(go()) == [
         "get_index_info",
+        "get_taste_profile",
         "get_watch_history",
         "ingest_letterboxd_data",
         "query_embedding_space",
@@ -570,7 +571,12 @@ def test_read_only_tools_advertise_annotations(client):
             return {t.name: t.annotations for t in (await c.list_tools()).tools}
 
     ann = run(go())
-    for name in ("query_embedding_space", "get_watch_history", "get_index_info"):
+    for name in (
+        "query_embedding_space",
+        "get_watch_history",
+        "get_index_info",
+        "get_taste_profile",
+    ):
         assert ann[name] is not None and ann[name].read_only_hint is True
     for name in ("ingest_letterboxd_data", "record_rl_feedback"):
         assert ann[name] is not None and ann[name].read_only_hint is False
@@ -1145,3 +1151,65 @@ def test_watch_together_blend_supports_group_of_four(client):
         for name, film in picks.items():
             assert r["group_fit"][name]["because"]["film_id"] == film.film_id
     assert [r["film_id"] for r in wl["results"]] == [shared_wl.film_id]
+
+
+def test_taste_profile_summarizes_history_and_director_blind_spots(client):
+    art = client.ctx.artifact
+    # Cluster 0 (rows 0..24) are all Ridley Scott sci-fi films; cluster 1 (rows 25..49) another dir.
+    f0, f1, f25 = art.films[0], art.films[1], art.films[25]
+    ratings_csv = client.tmp_dir / "taste.csv"
+    ratings_csv.write_text(
+        "Const,Your Rating,Date Rated,Title,Title Type,Year\n"
+        f"{f0.imdb_id},10,2024-01-01,{f0.title},Movie,{f0.year}\n"
+        f"{f1.imdb_id},9,2024-01-02,{f1.title},Movie,{f1.year}\n"
+        f"{f25.imdb_id},4,2024-01-03,{f25.title},Movie,{f25.year}\n",
+        encoding="utf-8-sig",
+    )
+
+    async def go():
+        async with client as c:
+            empty = await call(c, "get_taste_profile")
+            await call(c, "ingest_letterboxd_data", local_zip_path=str(ratings_csv))
+            prof = await call(c, "get_taste_profile", top_n=3)
+            bad_prof = await call_error(c, "get_taste_profile", profile="nobody")
+            bad_n = await call_error(c, "get_taste_profile", top_n=0)
+            return empty, prof, bad_prof, bad_n
+
+    empty, prof, bad_prof, bad_n = run(go())
+    assert empty["total_watched"] == 0 and empty["blind_spots"] == []
+    assert prof["profile"] == "default"
+    assert prof["total_watched"] == 3 and prof["rated_count"] == 3
+    assert prof["average_rating"] == pytest.approx(3.83, abs=0.02)
+    assert prof["top_directors"][0]["name"] == f0.director
+    assert prof["top_directors"][0]["count"] == 2
+    assert prof["top_genres"][0]["name"] in f0.genres
+    assert prof["blind_spots"]
+    seen = {f0.film_id, f1.film_id, f25.film_id}
+    assert all(bs["film_id"] not in seen for bs in prof["blind_spots"])
+    assert all(bs["director"] == f0.director for bs in prof["blind_spots"])
+    assert all(f0.director in bs["reason"] for bs in prof["blind_spots"])
+    assert "unknown profile" in bad_prof
+    assert "top_n must be positive" in bad_n
+
+
+def test_five_films_cold_start_works_with_zero_ingest(client):
+    async def go():
+        async with client as c:
+            out = await call(
+                c,
+                "query_embedding_space",
+                positive_anchor_movies=[
+                    "Toy Film 000",
+                    "Toy Film 001",
+                    "Toy Film 002",
+                    "Toy Film 003",
+                    "Toy Film 004",
+                ],
+                k=5,
+                seed=7,
+            )
+            return out
+
+    out = run(go())
+    assert len(out["results"]) == 5
+    assert all(r["because"] is not None for r in out["results"])

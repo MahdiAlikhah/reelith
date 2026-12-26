@@ -43,7 +43,7 @@ def read(server, uri: str) -> str:
 
 def test_prompts_are_listed(srv):
     prompts = run(srv.list_prompts())
-    assert {p.name for p in prompts} == {"recommend", "onboard"}
+    assert {p.name for p in prompts} == {"recommend", "five_films", "onboard"}
 
 
 def test_resource_templates_are_listed(srv):
@@ -53,7 +53,11 @@ def test_resource_templates_are_listed(srv):
 
 def test_static_resources_are_listed(srv):
     resources = run(srv.list_resources())
-    assert {str(r.uri) for r in resources} == {"reelith://index", "reelith://history"}
+    assert {str(r.uri) for r in resources} == {
+        "reelith://index",
+        "reelith://history",
+        "reelith://taste",
+    }
 
 
 def test_index_resource_parses_as_json(srv):
@@ -94,3 +98,12 @@ def test_onboard_prompt_names_the_tool(srv):
     result = run(srv.get_prompt("onboard", {}))
     text = result.messages[0].content.text
     assert "ingest_letterboxd_data" in text
+    assert "query_embedding_space" in text
+
+
+def test_five_films_prompt_and_taste_resource(srv):
+    res = run(srv.get_prompt("five_films", {"films": "Stalker, Solaris, Cure"}))
+    text = res.messages[0].content.text
+    assert "Stalker, Solaris, Cure" in text and "query_embedding_space" in text
+    taste = json.loads(read(srv, "reelith://taste"))
+    assert taste["profile"] == "default" and taste["blind_spots"] == []

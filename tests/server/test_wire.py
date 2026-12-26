@@ -100,6 +100,7 @@ def test_tools_list_is_deterministic_and_complete(session):
         "record_rl_feedback",
         "get_watch_history",
         "get_index_info",
+        "get_taste_profile",
     ]
 
 

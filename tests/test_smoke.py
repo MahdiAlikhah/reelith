@@ -5,6 +5,7 @@ turns every release bump into a red CI run that has nothing to do with the
 change.
 """
 
+import json
 import tomllib
 from pathlib import Path
 
@@ -25,4 +26,16 @@ def test_server_advertises_the_package_version():
 
     project = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())
     assert create_server().version == project["project"]["version"]
+
+
+def test_server_json_matches_version_and_readme_marker():
+    """MCP Registry manifest stays synced with pyproject.toml and PyPI ownership marker."""
+    root = Path(__file__).resolve().parents[1]
+    version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+    manifest = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == version
+    assert manifest["packages"][0]["version"] == version
+    assert len(manifest["description"]) <= 100
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert f"mcp-name: {manifest['name']}" in readme
 

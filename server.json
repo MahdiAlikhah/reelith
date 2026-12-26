@@ -1,0 +1,32 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.MahdiAlikhah/reelith",
+  "title": "Reelith",
+  "description": "Local offline-first film recommender for Letterboxd, IMDb, and Trakt with Watch-Together blend.",
+  "websiteUrl": "https://reelith.go.altare.global/",
+  "repository": {
+    "url": "https://github.com/MahdiAlikhah/reelith",
+    "source": "github"
+  },
+  "version": "0.4.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "reelith",
+      "version": "0.4.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "TMDB_API_KEY",
+          "description": "Optional TMDB v3 API key for JustWatch streaming availability (watch_region/streaming_provider) and live_discover of brand-new releases",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

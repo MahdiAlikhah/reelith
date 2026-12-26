@@ -44,8 +44,10 @@ results as `movie_id`.
 ## 5. Answer questions about the user's own history
 `get_watch_history` returns what the user watched, when, and their rating —
 use it for "what did I watch last week?", "what did I rate highest?", or
-"have I seen X?". Do not answer from memory: the local history is the truth.
-Films the index does not know are still listed, with a null `film_id`.
+"have I seen X?". Use `get_taste_profile` for "what's my taste profile?",
+"who are my top directors?", or "what are my blind spots?". Do not answer
+from memory: the local history is the truth. Films the index does not know
+are still listed, with a null `film_id`.
 
 ## 6. Know what the index can filter
 `get_index_info` reports how many films carry `year`, `director`, `runtime_minutes`,
@@ -62,10 +64,11 @@ never invent missing fields; `query_embedding_space` sets `filter_note` when a
 filter cannot be honoured.
 
 ## 7. Onboarding
-If no history is loaded yet, ask for either their Letterboxd username (public
-profile) or a path to an export file (Letterboxd `.zip`, IMDb `.csv`, or Trakt
-`.zip`/`.json`/`.csv`), then call `ingest_letterboxd_data` with exactly one of
-those arguments. Explain that an export file is the fallback when a profile is
-private. Do not query before a successful ingest unless the user explicitly asks
-for a cold-start recommendation.
+Ingest is optional for a first recommendation. If no history is loaded yet,
+offer two paths: (1) name 3-5 favorite films right away and pass them straight
+to `query_embedding_space` (no account needed), or (2) load full history for
+watched masking and personalization via `ingest_letterboxd_data` with exactly
+one of `username` (public Letterboxd profile) or `local_zip_path` (Letterboxd
+`.zip`, IMDb `.csv`, or Trakt `.zip`/`.json`/`.csv`). Explain that an export
+file is the fallback when a profile is private.
 """

@@ -27,7 +27,8 @@ Tell your AI assistant what you're in the mood for — or who you're watching wi
 - **Grounded picks, zero hallucinations:** Every recommendation comes from real collaborative-filtering vectors (145M Letterboxd ratings), with engine-computed `because` (closest anchor) and `because_history` (closest 4★+/liked film) attribution.
 - **Watchlist triage:** Pass `watchlist_only=True` to rank only films sitting on your Letterboxd, IMDb, or Trakt watchlist — with or without mood anchors.
 - **Watch-Together group blend (2, 3, 4+ people):** Load friends once via `profile="name"`, then call `blend_with=["alex", "sam", ...]`. Masks the union of everyone's watched films, prioritizes shared watchlists, scores by least-misery overlap (`0.5·mean + 0.5·min`), and returns per-person `group_fit`.
-- **Works with Letterboxd, IMDb & Trakt:** Auto-detects Letterboxd `.zip` (or public username), IMDb `.csv` (ratings or watchlist), and Trakt `.zip`/`.json`/`.csv`, resolving directly by `imdb_id` and `tmdb_id`.
+- **No account required — or full history from Letterboxd, IMDb & Trakt:** Start in 10 seconds by naming 5 favorite films (`five_films` prompt), or load your full history from Letterboxd (`.zip` or public username), IMDb (`.csv` ratings or watchlist), or Trakt (`.zip`/`.json`/`.csv`), resolving directly by `imdb_id` and `tmdb_id`.
+- **Local taste profile & blind spots:** Inspect your top genres, decades, favorite directors, and unseen films by directors you love (`get_taste_profile`) — 100% local, zero network.
 - **Fresh releases + optional streaming filters:** Weekly fold-in deltas (`delta.parquet`) add recent releases into the frozen vector space without retraining. Set `TMDB_API_KEY` to unlock JustWatch streaming availability (`watch_region`, `streaming_provider`) and on-the-fly `live_discover=True` for brand-new films.
 
 ## Quick start
@@ -69,17 +70,18 @@ First run caches the `data-v2` index (~59 MB) in `~/.reelith/artifact/` and loca
 
 ## MCP surface (for agents & integrations)
 
-`reelith` exposes **5 structured-output tools** over stdio, plus MCP `instructions` that teach the client how to route moods into anchor films:
+`reelith` exposes **6 structured-output tools** over stdio, plus MCP `instructions` that teach the client how to route moods into anchor films:
 
 | Tool | Use it when the user asks... | Key parameters |
 |---|---|---|
 | `ingest_letterboxd_data` | "Load my Letterboxd / IMDb / Trakt history" or "add my friend Alex" | `username` **or** `local_zip_path` (`.zip`/`.csv`/`.json`), `profile="default"` |
-| `query_embedding_space` | "Recommend something like X", "pick from my watchlist", "what should we watch together?", "what's on Netflix US?" | `positive_anchor_movies`, `negative_anchor_movies`, `director`, `genre`, `year_min`/`year_max`, `runtime_max_minutes`, `watchlist_only`, `blend_with`, `watch_region`, `streaming_provider`, `live_discover` |
+| `query_embedding_space` | "Recommend something like X", "here are 5 films I love", "pick from my watchlist", "what should we watch together?", "what's on Netflix US?" | `positive_anchor_movies`, `negative_anchor_movies`, `director`, `genre`, `year_min`/`year_max`, `runtime_max_minutes`, `watchlist_only`, `blend_with`, `watch_region`, `streaming_provider`, `live_discover` |
 | `record_rl_feedback` | "More like that", "not for me", or "I've already seen it" | `movie_id` (`film_id` from results), `feedback_type` (`accept` \| `reject_dislike` \| `reject_seen_it`) |
 | `get_watch_history` | "What did I watch recently?", "what did I rate highest?", "have I seen X?" | `limit=20` |
+| `get_taste_profile` | "What's my taste profile?", "who are my top directors?", "what are my blind spots?" | `profile="default"`, `top_n=5` |
 | `get_index_info` | Check index size, metadata filter coverage, watchlist count, or loaded friend `profiles` | *(none)* |
 
-Also exposes prompts (`recommend`, `onboard`) and read-only resources (`reelith://index`, `reelith://history`, `reelith://films/{slug}`).
+Also exposes prompts (`five_films`, `recommend`, `onboard`) and read-only resources (`reelith://index`, `reelith://history`, `reelith://taste`, `reelith://films/{slug}`).
 
 ## How it works
 
@@ -126,3 +128,5 @@ Code is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) — f
 The recommendation index is separate and not covered by any commercial code license: `data-v2` is derived from Titouan Mokrani's [Letterboxd 145M ratings dataset](https://huggingface.co/datasets/titouann/letterboxd-140M-movies-ratings-2026) ([CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)); `data-v1` (and the offline fallback rebuild) uses the [10M dataset](https://huggingface.co/datasets/titouann/letterboxd-10m-movies-ratings-2025) ([CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)).
 
 reelith is not affiliated with or endorsed by Letterboxd, TMDB, or IMDb.
+
+<!-- mcp-name: io.github.MahdiAlikhah/reelith -->

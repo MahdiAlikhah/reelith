@@ -163,6 +163,37 @@ class IndexInfo(TypedDict):
     filter_coverage: dict[str, int]
 
 
+class TasteBucket(TypedDict):
+    name: str
+    count: int
+    average_rating: float | None
+
+
+class BlindSpot(TypedDict):
+    film_id: int
+    slug: str
+    title: str
+    year: int | None
+    director: str | None
+    score: float
+    imdb_url: str | None
+    tmdb_id: int | None
+    reason: str
+
+
+class TasteProfile(TypedDict):
+    profile: str
+    total_watched: int
+    rated_count: int
+    liked_count: int
+    average_rating: float | None
+    watchlist_count: int
+    top_genres: list[TasteBucket]
+    top_decades: list[TasteBucket]
+    top_directors: list[TasteBucket]
+    blind_spots: list[BlindSpot]
+
+
 _context: Context | None = None
 
 
@@ -252,6 +283,16 @@ def _register_resources(server: MCPServer) -> None:
         return json.dumps(rows, indent=2)
 
     @server.resource(
+        "reelith://taste",
+        name="taste",
+        title="Taste profile and blind spots",
+        description="Top genres, decades, directors, and unseen director blind spots.",
+        mime_type="application/json",
+    )
+    def taste_resource() -> str:
+        return json.dumps(_compute_taste_profile(_ctx(), DEFAULT_PROFILE, 5), indent=2)
+
+    @server.resource(
         "reelith://films/{slug}",
         name="film",
         title="Film record",
@@ -285,7 +326,7 @@ def _register_resources(server: MCPServer) -> None:
 
 
 def _register_prompts(server: MCPServer) -> None:
-    """The two jobs a user starts rather than the model."""
+    """User-initiated entry points (with or without a watch-history account)."""
 
     @server.prompt(
         name="recommend",
@@ -300,17 +341,40 @@ def _register_prompts(server: MCPServer) -> None:
         )
 
     @server.prompt(
+        name="five_films",
+        title="Start with 5 favorite films",
+        description=(
+            "No account needed: name 5 films you love to get grounded recommendations right away."
+        ),
+    )
+    def five_films(films: str = "") -> str:
+        if films.strip():
+            return (
+                f"Here are my favorite films: {films.strip()}.\n\n"
+                "Pass them directly as positive_anchor_movies to query_embedding_space "
+                "(no ingest needed) and show me only what the engine returns."
+            )
+        return (
+            "Ask me to name 5 films I love (no Letterboxd/IMDb/Trakt account needed), "
+            "then pass them directly as positive_anchor_movies to query_embedding_space "
+            "and show me only what the engine returns."
+        )
+
+    @server.prompt(
         name="onboard",
         title="Load my film history",
         description=(
-            "Set up the personal side: a Letterboxd username or Letterboxd/IMDb/Trakt export."
+            "Start with 5 favorite films right away, or load a Letterboxd/IMDb/Trakt export."
         ),
     )
     def onboard() -> str:
         return (
-            "Set up reelith for my film history. Ask me for my Letterboxd username or "
-            "the path to my export file (Letterboxd .zip, IMDb .csv, or Trakt .zip/.json/.csv), "
-            "then call ingest_letterboxd_data with exactly one of them."
+            "Offer two ways to get started with reelith:\n"
+            "1. No account needed: ask for 3-5 favorite films and call query_embedding_space "
+            "directly.\n"
+            "2. Full history + watched masking: ask for a Letterboxd username or the path to "
+            "a local export file (Letterboxd .zip, IMDb .csv, or Trakt .zip/.json/.csv), then "
+            "call ingest_letterboxd_data with exactly one of them."
         )
 
 
@@ -635,7 +699,8 @@ def _register(server: MCPServer) -> None:
             }
 
         if taste_pairs:
-            fetch_k = min(max(REGION_SIZE, k * 5), available)
+            min_pool = 100 if len(taste_pairs) >= 3 else REGION_SIZE
+            fetch_k = min(max(min_pool, k * 5), available)
         elif provider_needle:
             fetch_k = min(max(k * 4, 25), available)
         else:
@@ -841,6 +906,36 @@ def _register(server: MCPServer) -> None:
                 "total": len(films),
             },
         }
+
+    @server.tool(
+        structured_output=True,
+        annotations=ToolAnnotations(
+            readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+        ),
+    )
+    async def get_taste_profile(
+        profile: str = DEFAULT_PROFILE,
+        top_n: int = 5,
+    ) -> TasteProfile:
+        """Summarize a profile's top genres, decades, directors, and unseen blind spots.
+
+        Computed locally from stored watch history and index metadata (zero network).
+        `blind_spots` lists unseen films by the profile's favorite directors, ranked by
+        fit to their taste vector.
+        """
+        if top_n <= 0:
+            raise ToolError(f"top_n must be positive, got {top_n}")
+        try:
+            prof = normalize_profile(profile)
+        except ValueError as e:
+            raise ToolError(str(e)) from None
+        ctx = _ctx()
+        if prof != DEFAULT_PROFILE and prof not in set(ctx.state.list_profiles()):
+            raise ToolError(
+                f"unknown profile {prof!r}; ingest it first with "
+                f"ingest_letterboxd_data(..., profile={prof!r})"
+            )
+        return await asyncio.to_thread(_compute_taste_profile, ctx, prof, top_n)
 
 
 def _imdb_url(imdb_id: str | None) -> str | None:
@@ -1134,6 +1229,163 @@ def _group_watchlist_ids(ctx: Context, profiles: list[str]) -> tuple[set[int], s
     if shared:
         return shared, f"shared watchlist picks ({len(shared)} in common)"
     return set(counts), ""
+
+
+def _split_directors(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _rank_buckets(
+    buckets: dict[str, list[float]], top_n: int
+) -> list[TasteBucket]:
+    # buckets[name] = [count, rating_sum, rating_n, high_signal_count]
+    ordered = sorted(
+        buckets.items(),
+        key=lambda kv: (
+            -kv[1][3],
+            -kv[1][0],
+            -(kv[1][1] / kv[1][2] if kv[1][2] else 0.0),
+            kv[0],
+        ),
+    )
+    return [
+        {
+            "name": name,
+            "count": int(stats[0]),
+            "average_rating": round(stats[1] / stats[2], 2) if stats[2] else None,
+        }
+        for name, stats in ordered[:top_n]
+    ]
+
+
+def _compute_taste_profile(ctx: Context, profile: str, top_n: int) -> TasteProfile:
+    events = ctx.state.rated_history(profile)
+    watched_ids = ctx.state.watched_film_ids(profile)
+    watchlist_count = len(ctx.state.watchlist_film_ids(profile))
+    if not events:
+        return {
+            "profile": profile,
+            "total_watched": 0,
+            "rated_count": 0,
+            "liked_count": 0,
+            "average_rating": None,
+            "watchlist_count": watchlist_count,
+            "top_genres": [],
+            "top_decades": [],
+            "top_directors": [],
+            "blind_spots": [],
+        }
+
+    genre_b: dict[str, list[float]] = {}
+    decade_b: dict[str, list[float]] = {}
+    dir_b: dict[str, list[float]] = {}
+    ratings_all: list[float] = []
+    liked_count = 0
+
+    def _add(store: dict[str, list[float]], key: str, rating: float | None, is_high: bool) -> None:
+        rec = store.setdefault(key, [0.0, 0.0, 0.0, 0.0])
+        rec[0] += 1.0
+        if rating is not None:
+            rec[1] += float(rating)
+            rec[2] += 1.0
+        if is_high:
+            rec[3] += 1.0
+
+    for ev in events:
+        film = ctx.artifact.by_film_id(ev["film_id"])
+        if film is None:
+            continue
+        rating = ev["rating"]
+        liked = bool(ev["liked"])
+        if rating is not None:
+            ratings_all.append(float(rating))
+        if liked:
+            liked_count += 1
+        is_high = liked or (rating is not None and rating >= 4.0)
+        for g in film.genres:
+            _add(genre_b, g, rating, is_high)
+        if film.year is not None:
+            _add(decade_b, f"{(film.year // 10) * 10}s", rating, is_high)
+        for d in _split_directors(film.director):
+            _add(dir_b, d, rating, is_high)
+
+    top_genres = _rank_buckets(genre_b, top_n)
+    top_decades = _rank_buckets(decade_b, top_n)
+    top_directors = _rank_buckets(dir_b, top_n)
+
+    # Director blind spots: unseen films by favorite directors ranked by taste fit.
+    loved_dirs = [b for b in _rank_buckets(dir_b, max(top_n * 2, 10)) if dir_b[b["name"]][3] > 0]
+    if not loved_dirs:
+        loved_dirs = top_directors
+    loved_map = {b["name"].casefold(): b for b in loved_dirs}
+
+    taste_pairs = _blend_taste_vectors(ctx, [profile])
+    taste_vec = taste_pairs[0][1] if taste_pairs else None
+
+    blind_spots: list[BlindSpot] = []
+    if loved_map and taste_vec is not None:
+        raw_cands: list[tuple[float, int, object, TasteBucket]] = []
+        for f in ctx.artifact.films:
+            if f.film_id in watched_ids or not f.director:
+                continue
+            matched = next(
+                (
+                    loved_map[d.casefold()]
+                    for d in _split_directors(f.director)
+                    if d.casefold() in loved_map
+                ),
+                None,
+            )
+            if matched is None:
+                continue
+            score = float(ctx.artifact.matrix[f.row] @ taste_vec)
+            rc = f.rating_count if f.rating_count is not None else 100
+            raw_cands.append((score, rc, f, matched))
+
+        # Prefer well-rated films (>=50 ratings) when available so obscure shorts don't dominate.
+        confident = [c for c in raw_cands if c[1] >= 50]
+        pool = confident if len(confident) >= top_n else raw_cands
+        pool.sort(key=lambda item: (-item[0], -item[1]))
+
+        per_dir: dict[str, int] = {}
+        for score, _, f, bucket in pool:
+            dname = bucket["name"]
+            if per_dir.get(dname, 0) >= 2:
+                continue
+            per_dir[dname] = per_dir.get(dname, 0) + 1
+            detail = f"{bucket['count']} watched"
+            if bucket["average_rating"] is not None:
+                detail += f", avg {bucket['average_rating']:.1f}★"
+            blind_spots.append(
+                {
+                    "film_id": f.film_id,
+                    "slug": f.slug,
+                    "title": f.title,
+                    "year": f.year,
+                    "director": f.director,
+                    "score": round(score, 4),
+                    "imdb_url": _imdb_url(f.imdb_id),
+                    "tmdb_id": f.tmdb_id,
+                    "reason": f"Unseen film by {dname} ({detail})",
+                }
+            )
+            if len(blind_spots) >= top_n:
+                break
+
+    return {
+        "profile": profile,
+        "total_watched": len(watched_ids),
+        "rated_count": len(ratings_all),
+        "liked_count": liked_count,
+        "average_rating": round(sum(ratings_all) / len(ratings_all), 2) if ratings_all else None,
+        "watchlist_count": watchlist_count,
+        "top_genres": top_genres,
+        "top_decades": top_decades,
+        "top_directors": top_directors,
+        "blind_spots": blind_spots,
+    }
 
 
 def _pack_candidates(
